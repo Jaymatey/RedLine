@@ -1,0 +1,10 @@
+fastapi
+uvicorn[standard]
+httpx
+sympy
+pillow
+pillow-heif
+pydantic
+python-multipart
+rapidocr
+onnxruntime
