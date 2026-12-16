@@ -1,9 +1,9 @@
 # Stage 1: Build the React + Vite frontend
 FROM node:20-slim AS frontend-builder
 WORKDIR /frontend
-COPY Frontend/package*.json ./
+COPY frontend/package*.json ./
 RUN npm ci
-COPY Frontend/ ./
+COPY frontend/ ./
 RUN npm run build
 
 # Stage 2: Python backend + RapidOCR + SymPy + built frontend
@@ -17,11 +17,11 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 WORKDIR /app
 
-COPY Backend/requirements.txt ./
+COPY backend/requirements.txt ./
 RUN pip install --no-cache-dir -r requirements.txt
 RUN python3 -c "from rapidocr import RapidOCR; RapidOCR()"
 
-COPY Backend/ ./
+COPY backend/ ./
 COPY --from=frontend-builder /frontend/dist ./static
 RUN mkdir -p /app/uploads && chmod -R 777 /app
 
