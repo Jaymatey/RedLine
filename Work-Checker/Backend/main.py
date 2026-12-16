@@ -2259,3 +2259,6 @@ def get_progress():
         history.append(item)
 
     return {"skills": skills, "history": history}
+    STATIC_DIR = BASE_DIR / "static"
+if STATIC_DIR.exists():
+    app.mount("/", StaticFiles(directory=STATIC_DIR, html=True), name="frontend")
