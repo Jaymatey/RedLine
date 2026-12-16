@@ -1941,89 +1941,6 @@ body {
     padding: 14px 14px 24px;
   }
 }
-@media (max-width: 640px) {
-  /* Free up vertical screen space on phones */
-  .rl-header {
-    position: static;
-  }
-  .rl-header-inner {
-    padding: 10px 12px;
-    gap: 10px;
-  }
-  .rl-segmented {
-    width: 100%;
-    order: 3;
-  }
-  .rl-seg-btn {
-    flex: 1;
-    justify-content: center;
-  }
-  .rl-header-actions {
-    width: 100%;
-    justify-content: space-between;
-    gap: 6px;
-  }
-
-  /* Turn Accessibility & Language popovers into clean bottom sheets */
-  .rl-popover,
-  .rl-lang-menu {
-    position: fixed;
-    top: auto;
-    bottom: 12px;
-    left: 12px;
-    right: 12px;
-    inset-inline-end: auto;
-    width: auto;
-    max-height: 70vh;
-    overflow-y: auto;
-  }
-
-  /* Prevent iOS Safari from auto-zooming when typing answers */
-  .rl-input {
-    font-size: 16px;
-  }
-
-  /* Comfortable phone card & modal proportions */
-  .rl-card {
-    padding: 15px;
-    border-radius: 15px;
-  }
-  .rl-dropzone {
-    padding: 34px 16px;
-  }
-  .rl-skills-grid {
-    grid-template-columns: 1fr;
-  }
-  .rl-modal-backdrop {
-    padding: 10px;
-  }
-  .rl-modal {
-    padding: 16px;
-    max-height: 92vh;
-    border-radius: 16px;
-  }
-
-  /* Center the scientific calculator cleanly with scroll safety */
-  .rl-calc {
-    left: 10px;
-    right: 10px;
-    bottom: 10px;
-    width: auto;
-    max-width: none;
-    max-height: 78vh;
-    overflow-y: auto;
-    padding: 12px;
-  }
-  .rl-calc-key {
-    height: 40px;
-  }
-
-  .rl-footer {
-    flex-direction: column;
-    align-items: flex-start;
-    gap: 6px;
-  }
-}
 
 @media (prefers-reduced-motion: reduce) {
   *,
@@ -2031,5 +1948,237 @@ body {
   *::after {
     animation-duration: 0.01ms !important;
     transition-duration: 0.01ms !important;
+  }
+}
+/* Remove mobile tap-highlight blue flashes and accidental text selection on buttons */
+html,
+body,
+button,
+a,
+label,
+input,
+select,
+[role="button"] {
+  -webkit-tap-highlight-color: transparent;
+}
+
+button,
+label,
+[role="button"],
+.rl-calc,
+.rl-sym-bar,
+.rl-segmented {
+  -webkit-touch-callout: none;
+  -webkit-user-select: none;
+  user-select: none;
+  touch-action: manipulation;
+}
+
+:focus {
+  outline: none;
+}
+
+/* Touch devices: eliminate focus rings and sticky blue hover boxes after tapping */
+@media (hover: none) and (pointer: coarse) {
+  :focus-visible {
+    outline: none;
+  }
+
+  .rl-calc-screen {
+    cursor: default;
+  }
+
+  .rl-calc-screen:focus-within {
+    border-color: var(--border);
+    box-shadow: none;
+  }
+
+  .rl-sym-btn:hover {
+    border-color: var(--border);
+    background: var(--surface);
+    color: var(--text);
+  }
+
+  .rl-speak-btn:hover {
+    border-color: var(--border);
+    color: var(--text-secondary);
+  }
+
+  .rl-calc-const-btn:hover {
+    border-color: var(--border);
+    background: var(--surface-2);
+  }
+
+  .rl-calc-key:hover:not(.op):not(.danger):not(.eq):not(.num) {
+    background: var(--surface-2);
+    border-color: var(--border);
+  }
+
+  .rl-calc-key.num:hover {
+    background: var(--surface);
+    border-color: var(--border);
+  }
+
+  .rl-history-item:hover {
+    border-color: var(--border);
+    background: var(--surface-2);
+    transform: none;
+  }
+}
+
+/* Native-feeling phone layout */
+@media (max-width: 640px) {
+  /* Remove sticky + backdrop-filter so fixed bottom-sheet popovers anchor to the screen */
+  .rl-header {
+    position: static;
+    background: var(--surface);
+    backdrop-filter: none;
+    -webkit-backdrop-filter: none;
+  }
+
+  .rl-header-inner {
+    padding: 10px 12px;
+    gap: 10px;
+  }
+
+  .rl-brand {
+    width: 100%;
+  }
+
+  .rl-segmented {
+    width: 100%;
+    order: 3;
+  }
+
+  .rl-seg-btn {
+    flex: 1;
+    justify-content: center;
+    padding: 8px 10px;
+  }
+
+  .rl-header-actions {
+    width: 100%;
+    flex-wrap: nowrap;
+    justify-content: space-between;
+    gap: 6px;
+    overflow-x: auto;
+    scrollbar-width: none;
+    padding-bottom: 1px;
+  }
+
+  .rl-header-actions::-webkit-scrollbar {
+    display: none;
+  }
+
+  .rl-header-actions .rl-btn {
+    height: 34px;
+    padding: 0 9px;
+    font-size: 12px;
+    flex-shrink: 0;
+  }
+
+  .rl-header-actions .rl-btn-icon {
+    width: 34px;
+    padding: 0;
+  }
+
+  /* Bottom-sheet popovers for Display & Language menus */
+  .rl-popover,
+  .rl-lang-menu {
+    position: fixed;
+    top: auto;
+    bottom: max(12px, env(safe-area-inset-bottom));
+    left: 12px;
+    right: 12px;
+    inset-inline-end: auto;
+    width: auto;
+    max-height: 68vh;
+    overflow-y: auto;
+    z-index: 90;
+  }
+
+  .rl-main {
+    padding: 12px 12px 28px;
+  }
+
+  .rl-card {
+    padding: 14px;
+    border-radius: 15px;
+  }
+
+  .rl-card-head {
+    margin-bottom: 12px;
+    gap: 8px;
+  }
+
+  .rl-toolbar {
+    width: 100%;
+    gap: 6px;
+  }
+
+  .rl-toolbar .rl-btn-primary {
+    margin-inline-start: auto;
+  }
+
+  .rl-dropzone {
+    padding: 32px 16px;
+  }
+
+  /* Prevent iOS Safari auto-zoom when tapping answer inputs */
+  .rl-input {
+    font-size: 16px;
+    padding: 11px 12px;
+  }
+
+  .rl-sym-btn {
+    height: 32px;
+    min-width: 32px;
+  }
+
+  .rl-skills-grid {
+    grid-template-columns: 1fr;
+  }
+
+  .rl-modal-backdrop {
+    padding: 10px;
+  }
+
+  .rl-modal {
+    padding: 16px;
+    max-height: 92vh;
+    border-radius: 16px;
+  }
+
+  /* Docked mobile calculator sheet */
+  .rl-calc {
+    left: 8px;
+    right: 8px;
+    bottom: max(8px, env(safe-area-inset-bottom));
+    width: auto;
+    max-width: none;
+    max-height: 80vh;
+    overflow-y: auto;
+    padding: 12px;
+    border-radius: 18px;
+    transform: none !important;
+  }
+
+  .rl-calc-dragbar {
+    cursor: default;
+  }
+
+  .rl-calc-key {
+    height: 42px;
+    font-size: 14px;
+  }
+
+  .rl-calc-key.num {
+    font-size: 16px;
+  }
+
+  .rl-footer {
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 6px;
   }
 }

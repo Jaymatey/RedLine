@@ -42,7 +42,9 @@ import {
 } from "lucide-react";
 import { LANGUAGES, getLangMeta, getTranslator } from "./i18n";
 
-const API = (import.meta.env.VITE_API_URL || "http://127.0.0.1:8000").replace(/\/$/, "");
+const API = (
+  import.meta.env.VITE_API_URL ?? (import.meta.env.DEV ? "http://127.0.0.1:8000" : "")
+).replace(/\/$/, "");
 
 /* Consistent, polished English copy across every visible tag, button, and message */
 const POLISHED_EN_BASE = {
@@ -77,21 +79,28 @@ const POLISHED_EN_BASE = {
   twoToUnlock: "Solve 2 to unlock",
   unlocked: "Unlocked",
   guidePill: "Learn by Fixing",
-  guideDesc: "Pinpoint the exact line where your reasoning breaks—then earn the breakdown by mastering the rule.",
+  guideDesc:
+    "Pinpoint the exact line where your reasoning breaks—then earn the breakdown by mastering the rule.",
   g1Title: "1. Precision RedLine",
-  g1Desc: "Every handwritten step is verified symbolically with SymPy to underline the exact first mistake.",
+  g1Desc:
+    "Every handwritten step is verified symbolically with SymPy to underline the exact first mistake.",
   g2Title: "2. Prove the Concept",
-  g2Desc: "Complete two focused, spoiler-free drills testing the same rule with fresh numbers.",
+  g2Desc:
+    "Complete two focused, spoiler-free drills testing the same rule with fresh numbers.",
   g3Title: "3. Lock In Mastery",
-  g3Desc: "Unlock the concise diagnosis, track recurring error patterns, and drill weak spots before exams.",
+  g3Desc:
+    "Unlock the concise diagnosis, track recurring error patterns, and drill weak spots before exams.",
   cleanTitle: "Every step verified",
-  cleanDesc: "Symbolic verification and a second-pass visual audit confirmed zero mistakes across your solution.",
+  cleanDesc:
+    "Symbolic verification and a second-pass visual audit confirmed zero mistakes across your solution.",
   fixVerifiedTitle: "Fix verified!",
-  fixVerifiedDesc: "Your revised solution passed every check—this mistake is officially behind you.",
+  fixVerifiedDesc:
+    "Your revised solution passed every check—this mistake is officially behind you.",
   sympyLog: "Symbolic Verification Proof",
   stepsWord: "steps",
   flaggedLine: "Line",
-  mistakeStrip: "Solve both targeted drills below to unlock the exact breakdown of what went wrong.",
+  mistakeStrip:
+    "Solve both targeted drills below to unlock the exact breakdown of what went wrong.",
   insertInto: "Insert into Answer",
   format: "Format",
   typeAnswer: "Enter answer",
@@ -112,14 +121,16 @@ const POLISHED_EN_BASE = {
   practiseWeakest: "Drill Weakest Skill",
   generating: "Generating drill...",
   exportLog: "Print Study Sheet",
-  noMistakesYet: "No error patterns tracked yet. Check a handwritten solution to build your personalised mastery profile.",
+  noMistakesYet:
+    "No error patterns tracked yet. Check a handwritten solution to build your personalised mastery profile.",
   fixedLabel: "Resolved",
   masteryWord: "mastery",
   loading: "Loading...",
   drillBtn: "Drill",
   archiveTitle: "Resolved Archive",
   archiveHint: "Select any entry to inspect the annotated sheet",
-  archiveEmpty: "Unlocked breakdowns will appear here so you can review them before exams.",
+  archiveEmpty:
+    "Unlocked breakdowns will appear here so you can review them before exams.",
   mastered: "Mastered",
   improving: "Improving",
   needsPractice: "Focus Area",
@@ -137,7 +148,8 @@ const POLISHED_EN_BASE = {
 const POLISHED_EN_US = {
   ...POLISHED_EN_BASE,
   highContrastDesc: "Colorblind-safe palette & sharper borders",
-  noMistakesYet: "No error patterns tracked yet. Check a handwritten solution to build your personalized mastery profile.",
+  noMistakesYet:
+    "No error patterns tracked yet. Check a handwritten solution to build your personalized mastery profile.",
 };
 
 const DOWNLOAD_LABELS = {
@@ -201,7 +213,6 @@ function DotRippleLoader({ highContrast = false, theme = "dark", label = "" }) {
       canvas.height = Math.round(height * dpr);
       ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
 
-      // Tightly packed staggered micro-dots (~10px pitch)
       const spacing = 10;
       const cols = Math.ceil(width / spacing) + 2;
       const rows = Math.ceil(height / spacing) + 2;
@@ -245,7 +256,6 @@ function DotRippleLoader({ highContrast = false, theme = "dark", label = "" }) {
       const elapsed = prefersReduced ? 1.4 : (now - start) * 0.001;
       ctx.clearRect(0, 0, width, height);
 
-      // Soft ambient rose-crimson luminescence with zero hard circular edges
       const cx = width * 0.5;
       const cy = height * 0.5;
       const breathe = 0.5 + 0.5 * Math.sin(elapsed * 1.35);
@@ -1308,7 +1318,10 @@ const TEXT_SCALES = [
 
 export default function App() {
   const [theme, setTheme] = useState(
-    () => localStorage.getItem("redline-theme") || document.documentElement.getAttribute("data-theme") || "dark"
+    () =>
+      localStorage.getItem("redline-theme") ||
+      document.documentElement.getAttribute("data-theme") ||
+      "dark"
   );
   const [highContrast, setHighContrast] = useState(
     () => localStorage.getItem("redline-contrast") === "high"
@@ -1364,6 +1377,13 @@ export default function App() {
   const [calcPos, setCalcPos] = useState({ x: 0, y: 0 });
   const [calcDragging, setCalcDragging] = useState(false);
 
+  // Detect primary touchscreen devices so mobile soft keyboard never interrupts calculator taps
+  const [isTouchDevice, setIsTouchDevice] = useState(() =>
+    typeof window !== "undefined"
+      ? window.matchMedia("(pointer: coarse)").matches
+      : false
+  );
+
   const [progress, setProgress] = useState({ skills: [], history: [] });
   const [reviewItem, setReviewItem] = useState(null);
 
@@ -1395,7 +1415,8 @@ export default function App() {
   const baseT = useMemo(() => getTranslator(lang), [lang]);
   const t = useMemo(() => {
     if (lang.startsWith("en")) {
-      const overrides = lang === "en-US" || lang === "en-CA" ? POLISHED_EN_US : POLISHED_EN_BASE;
+      const overrides =
+        lang === "en-US" || lang === "en-CA" ? POLISHED_EN_US : POLISHED_EN_BASE;
       return (key) => overrides[key] ?? baseT(key);
     }
     return baseT;
@@ -1424,9 +1445,23 @@ export default function App() {
     }
   }, [calcHistory]);
 
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const mq = window.matchMedia("(pointer: coarse)");
+    const sync = (e) => setIsTouchDevice(e.matches);
+    setIsTouchDevice(mq.matches);
+    if (mq.addEventListener) {
+      mq.addEventListener("change", sync);
+      return () => mq.removeEventListener("change", sync);
+    }
+    mq.addListener?.(sync);
+    return () => mq.removeListener?.(sync);
+  }, []);
+
   // Keep browser tab title consistent with app state
   useEffect(() => {
-    document.title = tab === "progress" ? "RedLine — Mastery & Archive" : "RedLine — Learn by Fixing";
+    document.title =
+      tab === "progress" ? "RedLine — Mastery & Archive" : "RedLine — Learn by Fixing";
   }, [tab]);
 
   useEffect(() => {
@@ -1444,8 +1479,9 @@ export default function App() {
     };
   }, []);
 
+  // Auto-focus calculator typing input on desktop only (never pop up phone keyboard)
   useEffect(() => {
-    if (!calcOpen) return;
+    if (!calcOpen || isTouchDevice) return;
     const raf = requestAnimationFrame(() => {
       const el = calcInputRef.current;
       if (el) {
@@ -1454,7 +1490,7 @@ export default function App() {
       }
     });
     return () => cancelAnimationFrame(raf);
-  }, [calcOpen]);
+  }, [calcOpen, isTouchDevice]);
 
   useEffect(() => {
     document.documentElement.setAttribute("data-theme", theme);
@@ -1712,7 +1748,7 @@ export default function App() {
   };
 
   const handleCalcDragStart = (e) => {
-    if (e.target.closest("button")) return;
+    if (isTouchDevice || window.innerWidth <= 640 || e.target.closest("button")) return;
     const el = calcRef.current;
     if (!el) return;
     const rect = el.getBoundingClientRect();
@@ -1847,10 +1883,10 @@ export default function App() {
       } else {
         if (data.q1_correct && !data.q2_correct) {
           setActiveField(2);
-          requestAnimationFrame(() => ans2Ref.current?.focus());
+          if (!isTouchDevice) requestAnimationFrame(() => ans2Ref.current?.focus());
         } else if (!data.q1_correct) {
           setActiveField(1);
-          requestAnimationFrame(() => ans1Ref.current?.focus());
+          if (!isTouchDevice) requestAnimationFrame(() => ans1Ref.current?.focus());
         }
         const hints = [
           !data.q1_correct && data.q1_hint ? `Problem 1: ${data.q1_hint}` : "",
@@ -1972,6 +2008,7 @@ export default function App() {
   };
 
   const focusCalcAt = (pos) => {
+    if (isTouchDevice) return;
     requestAnimationFrame(() => {
       const el = calcInputRef.current;
       if (!el) return;
@@ -2012,8 +2049,8 @@ export default function App() {
     }
 
     if (keyObj.action === "back") {
-      const start = el?.selectionStart ?? calcExpr.length;
-      const end = el?.selectionEnd ?? calcExpr.length;
+      const start = isTouchDevice ? calcExpr.length : (el?.selectionStart ?? calcExpr.length);
+      const end = isTouchDevice ? calcExpr.length : (el?.selectionEnd ?? calcExpr.length);
       let next = calcExpr;
       let nextPos = start;
       if (start !== end) {
@@ -2044,8 +2081,16 @@ export default function App() {
         return;
       }
 
-      const start = el?.selectionStart ?? calcExpr.length;
-      const end = el?.selectionEnd ?? calcExpr.length;
+      if (calcJustEval && keyObj.variant === "num") {
+        const starter = keyObj.insert === "." ? "0." : keyObj.insert;
+        setCalcExpr(starter);
+        setCalcJustEval(false);
+        focusCalcAt(starter.length);
+        return;
+      }
+
+      const start = isTouchDevice ? calcExpr.length : (el?.selectionStart ?? calcExpr.length);
+      const end = isTouchDevice ? calcExpr.length : (el?.selectionEnd ?? calcExpr.length);
       const next = calcExpr.slice(0, start) + keyObj.insert + calcExpr.slice(end);
       setCalcExpr(next);
       setCalcJustEval(false);
@@ -3228,14 +3273,18 @@ export default function App() {
         )}
       </div>
 
-      {/* Movable Floating Scientific Calculator */}
+      {/* Movable Floating Scientific Calculator (Docked Sheet on Touchscreens) */}
       {calcOpen && (
         <aside
           ref={calcRef}
           className={`rl-calc rl-no-print ${calcDragging ? "dragging" : ""}`}
           dir="ltr"
           aria-label={t("calculator")}
-          style={{ transform: `translate3d(${calcPos.x}px, ${calcPos.y}px, 0)` }}
+          style={
+            isTouchDevice
+              ? undefined
+              : { transform: `translate3d(${calcPos.x}px, ${calcPos.y}px, 0)` }
+          }
         >
           <div
             className="rl-calc-dragbar"
@@ -3243,11 +3292,15 @@ export default function App() {
             onPointerMove={handleCalcDragMove}
             onPointerUp={handleCalcDragEnd}
             onPointerCancel={handleCalcDragEnd}
-            onDoubleClick={() => setCalcPos({ x: 0, y: 0 })}
-            title="Drag to move · Double-click to reset position"
+            onDoubleClick={() => {
+              if (!isTouchDevice) setCalcPos({ x: 0, y: 0 });
+            }}
+            title={isTouchDevice ? undefined : "Drag to move · Double-click to reset position"}
           >
             <span className="rl-calc-title">
-              <GripHorizontal size={15} style={{ color: "var(--text-muted)" }} />
+              {!isTouchDevice && (
+                <GripHorizontal size={15} style={{ color: "var(--text-muted)" }} />
+              )}
               {t("calculator")}
             </span>
             <div style={{ display: "flex", gap: 6, alignItems: "center" }}>
@@ -3271,7 +3324,12 @@ export default function App() {
             </div>
           </div>
 
-          <div className="rl-calc-screen" onClick={() => calcInputRef.current?.focus()}>
+          <div
+            className="rl-calc-screen"
+            onClick={() => {
+              if (!isTouchDevice) calcInputRef.current?.focus();
+            }}
+          >
             {calcHistoryHtml && (
               <div
                 className="rl-calc-hist"
@@ -3288,6 +3346,12 @@ export default function App() {
             <input
               ref={calcInputRef}
               value={calcExpr}
+              readOnly={isTouchDevice}
+              inputMode={isTouchDevice ? "none" : "text"}
+              tabIndex={isTouchDevice ? -1 : 0}
+              onFocus={(e) => {
+                if (isTouchDevice) e.target.blur();
+              }}
               onChange={(e) => {
                 setCalcExpr(e.target.value);
                 setCalcError("");
@@ -3300,7 +3364,7 @@ export default function App() {
                   handleCalcEval();
                 }
               }}
-              placeholder="Type calculation & press Enter..."
+              placeholder={isTouchDevice ? "0" : "Type calculation & press Enter..."}
               className="rl-calc-expr"
               aria-label="Calculator expression"
             />
@@ -3401,7 +3465,9 @@ export default function App() {
               <button
                 type="button"
                 onMouseDown={(e) => e.preventDefault()}
-                onClick={() => (drillData ? setDrillAns1(calcSendableVal) : setAns1(calcSendableVal))}
+                onClick={() =>
+                  drillData ? setDrillAns1(calcSendableVal) : setAns1(calcSendableVal)
+                }
                 className="rl-btn rl-btn-sm"
                 style={{ flex: 1 }}
               >
@@ -3410,7 +3476,9 @@ export default function App() {
               <button
                 type="button"
                 onMouseDown={(e) => e.preventDefault()}
-                onClick={() => (drillData ? setDrillAns2(calcSendableVal) : setAns2(calcSendableVal))}
+                onClick={() =>
+                  drillData ? setDrillAns2(calcSendableVal) : setAns2(calcSendableVal)
+                }
                 className="rl-btn rl-btn-sm"
                 style={{ flex: 1 }}
               >
