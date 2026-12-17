@@ -19,6 +19,7 @@ from datetime import datetime, timezone
 from functools import lru_cache
 from pathlib import Path
 from typing import Dict, List, Optional, Set, Tuple
+
 import httpx
 from fastapi import FastAPI, File, Form, HTTPException, Response, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
@@ -27,81 +28,7 @@ from PIL import Image, ImageDraw, ImageEnhance, ImageFile, ImageFont, ImageOps
 from pydantic import BaseModel
 
 from db import get_conn, init_db
-import os
-import httpx
 
-NVIDIA_API_KEY = os.getenv("NVIDIA_API_KEY", "").strip()
-NVIDIA_BASE_URL = os.getenv(
-    "NVIDIA_BASE_URL", "https://integrate.api.nvidia.com/v1/chat/completions"
-).strip()
-NVIDIA_VISION_MODEL = os.getenv(
-    "NVIDIA_VISION_MODEL", "nvidia/nemotron-3.5-super-vl-120b-a12b"
-).strip()
-NVIDIA_TEXT_MODEL = os.getenv(
-    "NVIDIA_TEXT_MODEL", "nvidia/nemotron-3.5-lightning-30b-a3b"
-).strip()
-
-
-async def call_nvidia_nim(
-    prompt: str,
-    image_b64: str | None = None,
-    image_mime: str = "image/jpeg",
-    system_prompt: str | None = None,
-    max_tokens: int = 4096,
-    enable_thinking: bool = False,
-    timeout: float = 75.0,
-) -> str:
-    if not NVIDIA_API_KEY:
-        raise RuntimeError("NVIDIA_API_KEY is not configured.")
-
-    messages = []
-    if system_prompt:
-        # NVIDIA NIM only supports structured content arrays on role="user"
-        messages.append({"role": "system", "content": system_prompt})
-
-    if image_b64:
-        model = NVIDIA_VISION_MODEL
-        temperature = 0.6  # NVIDIA's recommended default for vision on Nemotron 3.5 Super VL
-        user_content = [
-            {"type": "text", "text": prompt},
-            {
-                "type": "image_url",
-                "image_url": {"url": f"data:{image_mime};base64,{image_b64}"},
-            },
-        ]
-    else:
-        model = NVIDIA_TEXT_MODEL
-        temperature = 0.4
-        user_content = prompt
-
-    messages.append({"role": "user", "content": user_content})
-
-    payload = {
-        "model": model,
-        "messages": messages,
-        "max_tokens": max_tokens,
-        "temperature": temperature,
-        "top_p": 0.95,
-        "stream": False,
-        "chat_template_kwargs": {"enable_thinking": enable_thinking},
-    }
-
-    headers = {
-        "Authorization": f"Bearer {NVIDIA_API_KEY}",
-        "Content-Type": "application/json",
-        "Accept": "application/json",
-    }
-
-    async with httpx.AsyncClient(timeout=timeout) as client:
-        resp = await client.post(NVIDIA_BASE_URL, headers=headers, json=payload)
-        resp.raise_for_status()
-        data = resp.json()
-
-    choice = data["choices"][0]
-    content = (choice.get("message") or {}).get("content") or ""
-    if not content and choice.get("finish_reason") == "length":
-        raise RuntimeError("Model ran out of max_tokens before emitting content.")
-    return content
 
 ImageFile.LOAD_TRUNCATED_IMAGES = True
 
@@ -112,38 +39,38 @@ try:
 except ImportError:
     pass
 
-GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
-_raw_base = os.getenv(
-    "GEMINI_API_BASE", "https://generativelanguage.googleapis.com/v1beta/models"
-).strip().rstrip("/")
-GEMINI_API_BASE = (
-    _raw_base
-    if _raw_base.startswith(("http://", "https://"))
-    else "https://generativelanguage.googleapis.com/v1beta/models"
+
+# NVIDIA NIM configuration (only NVIDIA_API_KEY is required)
+NVIDIA_API_KEY = os.getenv("NVIDIA_API_KEY", "").strip()
+NVIDIA_BASE_URL = os.getenv(
+    "NVIDIA_BASE_URL", "https://integrate.api.nvidia.com/v1/chat/completions"
+).strip()
+NVIDIA_VISION_MODEL = os.getenv(
+    "NVIDIA_VISION_MODEL", "nvidia/nemotron-3.5-super-vl-120b-a12b"
+).strip()
+NVIDIA_TEXT_MODEL = os.getenv(
+    "NVIDIA_TEXT_MODEL", "nvidia/nemotron-3.5-lightning-30b-a3b"
+).strip()
+NVIDIA_ENABLE_THINKING = os.getenv("NVIDIA_ENABLE_THINKING", "false").strip().lower() in (
+    "1",
+    "true",
+    "yes",
 )
 
-# Free-tier priority cascade: highest accuracy first, instant failover on 429/404
-GEMINI_MODEL_PRIMARY = os.getenv("GEMINI_MODEL_PRIMARY", "gemini-4-hydrogen").strip()
-GEMINI_MODEL_CASCADE = [
-    m
-    for m in (
-        GEMINI_MODEL_PRIMARY,
-        os.getenv("GEMINI_MODEL_SMART", "gemini-3.8-flash").strip(),
-        "gemini-3.6-flash",
-        os.getenv("GEMINI_MODEL_FAST", "gemini-3.5-flash-lite").strip(),
-        "gemini-3.1-flash-lite",
-        "gemini-2.5-flash",
-    )
-    if m
-]
+NVIDIA_VISION_CASCADE = [m for m in (NVIDIA_VISION_MODEL,) if m]
+NVIDIA_TEXT_CASCADE: List[str] = []
+for _m in (NVIDIA_TEXT_MODEL, NVIDIA_VISION_MODEL):
+    if _m and _m not in NVIDIA_TEXT_CASCADE:
+        NVIDIA_TEXT_CASCADE.append(_m)
+
 ALLOWED_ORIGINS = [
     o.strip() for o in os.getenv("ALLOWED_ORIGINS", "*").split(",") if o.strip()
 ]
 
 # Memory & image guardrails tuned for Render Free (512 MB RAM)
 MAX_UPLOAD_BYTES = 10 * 1024 * 1024
-MAX_FULL_IMAGE_DIM = 1300
-MAX_ZOOM_CROP_WIDTH = 1000
+MAX_FULL_IMAGE_DIM = 1200
+MAX_ZOOM_CROP_WIDTH = 960
 MAX_CACHE_ENTRIES = 6
 MAX_STORED_UPLOADS = 15
 SYMPY_WORKER_MAX_CALLS = 10
@@ -223,8 +150,8 @@ _RE_PROSE_ARC_FUNC = re.compile(r"\b(?:arc|a)(sin|cos|tan|cot|sec|csc)\b", re.IG
 STAGE1_COMBINED_PROMPT = """You are reading a student's handwritten or typed STEM/CS solution sheet from top to bottom.
 Perform BOTH tasks in ONE JSON response:
 1. "lines": Segment EVERY distinct horizontal step/line in top-to-bottom order as sequential integers id = 1, 2, 3, ...
-   - "text": Transcribe the line verbatim as plain text/LaTeX (or exact code). Skip blank margins; if a top line is a page header/date, label it "(header)" rather than merging it into line 1's math. Inspect fractions, stacked numerators/denominators, exponents (including powers on fractions like (\\frac{1}{3})^2), inverses ^{-1}, primes, subscripts, radicals, signs, and units closely. Use notation established in line 1 to disambiguate similar handwritten glyphs. NEVER silently fix student mistakes.
-   - "box_2d": Return the tight 2D bounding box [ymin, xmin, ymax, xmax] normalized as integers from 0 to 1000 relative to the full image (top-left is [0, 0], bottom-right is [1000, 1000]) enclosing ONLY that specific horizontal line (including full stacked fractions on that line) so a red underline lands cleanly right beneath it.
+  - "text": Transcribe the line verbatim as plain text/LaTeX (or exact code). Skip blank margins; if a top line is a page header/date, label it "(header)" rather than merging it into line 1's math. Inspect fractions, stacked numerators/denominators, exponents (including powers on fractions like (\\frac{1}{3})^2), inverses ^{-1}, primes, subscripts, radicals, signs, and units closely. Use notation established in line 1 to disambiguate similar handwritten glyphs. NEVER silently fix student mistakes.
+  - "box_2d": Return the tight 2D bounding box [ymin, xmin, ymax, xmax] normalized as integers from 0 to 1000 relative to the full image (top-left is [0, 0], bottom-right is [1000, 1000]) enclosing ONLY that specific horizontal line (including full stacked fractions on that line) so a red underline lands cleanly right beneath it.
 2. "verify_code": Write ONE compact Python 3 SymPy verification snippet covering EVERY step line 2..N (skip headers, problem statement, prose-only lines).
 Already pre-imported (do NOT redefine): sp, math, single-letter Latin/Greek symbols (alpha, beta, gamma, delta, theta, phi, psi, omega, lam, mu, rho, sigma), trig/inverse-trig/hyperbolic/log/sqrt/exp/Rational/Abs/diff/integrate/limit/oo/factorial/binomial, and 5 helpers:
 - Indefinite integral (NEVER integrate yourself): verify_integral(integrand, {2: ('integral', e2), 3: ('result', e3), ...}, var=x)
@@ -266,12 +193,12 @@ RULES:
 2. OCR LOOKALIKE GUARDRAIL: Never flag an isolated visually ambiguous glyph swap as a student mistake if surrounding lines use the original symbol consistently.
 3. NO-ERROR CASE: Only set has_error=false if EVERY step line up to the final line is valid. If false, set error fields to null, error_line_ids=[], practice_scratchpad="", practice_problems=[].
 4. ERROR CASE:
-   - Put plain integer line number(s) of the FIRST erroneous line in error_line_ids and copy that line into error_line_transcription.
-   - subject must be one of: "Mathematics", "Physics", "Chemistry", "Biology", "Computer Science"; topic = specific subtopic; error_tag = reusable snake_case tag.
-   - hidden_explanation: crisp 1-2 sentences comparing the erroneous line directly against the previous valid line.
-   - Generate EXACTLY TWO short, single-line practice problems (under 12 words each, NO newlines) testing the exact same rule with DIFFERENT numbers/expressions. Solve both carefully from scratch in practice_scratchpad first so expected_answer and hint are 100% accurate.
-   - NO-SPOILER RULE: Questions and hints must NOT reveal the mistake from the uploaded sheet. Keep each hint under 18 words, nudging only the next step for THAT practice problem.
-   - CLEAN ANSWERS & LATEX: Wrap math in single $...$ (NEVER $$...$$). Escape backslashes in JSON. Pick clean exact answers (integers, simplified fractions, decimals, simple algebra, or standard unit-circle angles—NEVER awkward unevaluated inverse functions like arccot(3)). Never write computer names like arccot/arcsin in prose—use $\\cot^{-1}$, $\\sin^{-1}$. Use PLAIN ASCII ONLY in expected_answer and accepted_answers. Generic format description only in answer_format_hint.
+  - Put plain integer line number(s) of the FIRST erroneous line in error_line_ids and copy that line into error_line_transcription.
+  - subject must be one of: "Mathematics", "Physics", "Chemistry", "Biology", "Computer Science"; topic = specific subtopic; error_tag = reusable snake_case tag.
+  - hidden_explanation: crisp 1-2 sentences comparing the erroneous line directly against the previous valid line.
+  - Generate EXACTLY TWO short, single-line practice problems (under 12 words each, NO newlines) testing the exact same rule with DIFFERENT numbers/expressions. Solve both carefully from scratch in practice_scratchpad first so expected_answer and hint are 100% accurate.
+  - NO-SPOILER RULE: Questions and hints must NOT reveal the mistake from the uploaded sheet. Keep each hint under 18 words, nudging only the next step for THAT practice problem.
+  - CLEAN ANSWERS & LATEX: Wrap math in single $...$ (NEVER $$...$$). Escape backslashes in JSON. Pick clean exact answers (integers, simplified fractions, decimals, simple algebra, or standard unit-circle angles—NEVER awkward unevaluated inverse functions like arccot(3)). Never write computer names like arccot/arcsin in prose—use $\\cot^{-1}$, $\\sin^{-1}$. Use PLAIN ASCII ONLY in expected_answer and accepted_answers. Generic format description only in answer_format_hint.
 
 JSON SCHEMA:
 {"has_error":bool,"error_line_transcription":str|null,"error_line_ids":[int],"subject":str,"topic":str,"error_tag":str|null,"error_display_name":str|null,"hidden_explanation":str|null,"practice_scratchpad":str,"practice_problems":[{"id":1,"question":str,"answer_format_hint":str,"hint":str,"expected_answer":str,"accepted_answers":[str]},{"id":2,"question":str,"answer_format_hint":str,"hint":str,"expected_answer":str,"accepted_answers":[str]}]}"""
@@ -893,13 +820,6 @@ def run_safe_python_verifier(raw_reply: str) -> Tuple[str, str]:
     return _sympy_worker.run(code)
 
 
-def _safe_thinking_level(model_name: str, level: str) -> str:
-    lvl = (level or "LOW").upper()
-    if "gemini-4" in model_name and lvl == "MINIMAL":
-        return "LOW"
-    return lvl
-
-
 async def _llm_chat(
     client: httpx.AsyncClient,
     system_prompt: str,
@@ -909,79 +829,116 @@ async def _llm_chat(
     max_tokens: int = 4096,
     json_mode: bool = False,
     thinking_level: str = "LOW",
-    stage_label: str = "Gemini",
+    stage_label: str = "NVIDIA NIM",
     raise_on_error: bool = False,
 ) -> str:
-    api_key = GEMINI_API_KEY or os.getenv("GEMINI_API_KEY", "").strip()
+    api_key = NVIDIA_API_KEY or os.getenv("NVIDIA_API_KEY", "").strip()
     if not api_key:
-        raise HTTPException(status_code=500, detail="GEMINI_API_KEY is not configured on the server.")
+        raise HTTPException(
+            status_code=500,
+            detail="NVIDIA_API_KEY is not configured on the server.",
+        )
 
-    parts: List[dict] = []
-    for b64_img in (images or []):
-        parts.append({"inlineData": {"mimeType": "image/jpeg", "data": b64_img}})
-    parts.append({"text": user_content})
+    messages: List[dict] = []
+    if system_prompt:
+        messages.append({"role": "system", "content": system_prompt})
 
-    ordered: List[str] = []
-    for m in GEMINI_MODEL_CASCADE:
-        if m not in ordered:
-            ordered.append(m)
+    if images:
+        ordered = list(NVIDIA_VISION_CASCADE)
+        content_parts: List[dict] = [{"type": "text", "text": user_content}]
+        for b64_img in images:
+            image_url = (
+                b64_img
+                if b64_img.startswith("data:")
+                else f"data:image/jpeg;base64,{b64_img}"
+            )
+            content_parts.append(
+                {"type": "image_url", "image_url": {"url": image_url}}
+            )
+        messages.append({"role": "user", "content": content_parts})
+    else:
+        ordered = list(NVIDIA_TEXT_CASCADE)
+        messages.append({"role": "user", "content": user_content})
+
     now = time.monotonic()
     models_to_try = [m for m in ordered if _MODEL_COOLDOWN_UNTIL.get(m, 0.0) <= now] + [
         m for m in ordered if _MODEL_COOLDOWN_UNTIL.get(m, 0.0) > now
     ]
 
+    enable_thinking = NVIDIA_ENABLE_THINKING and (thinking_level or "LOW").upper() in ("MEDIUM", "HIGH")
+    headers = {
+        "Authorization": f"Bearer {api_key}",
+        "Content-Type": "application/json",
+        "Accept": "application/json",
+    }
+
     last_status, last_text = 500, ""
     t0 = time.monotonic()
 
     for m_idx, model_name in enumerate(models_to_try):
-        url = f"{GEMINI_API_BASE}/{model_name}:generateContent"
-        gen_cfg: dict = {
-            "maxOutputTokens": max_tokens,
-            "thinkingConfig": {"thinkingLevel": _safe_thinking_level(model_name, thinking_level)},
+        payload: dict = {
+            "model": model_name,
+            "messages": messages,
+            "max_tokens": max(max_tokens, 8192) if enable_thinking else max_tokens,
+            "temperature": 0.6 if enable_thinking else 0.2,
+            "stream": False,
         }
-        if json_mode:
-            gen_cfg["responseMimeType"] = "application/json"
+        if "super-vl" in model_name:
+            payload["reasoning_effort"] = "low" if enable_thinking else "none"
+        else:
+            payload["chat_template_kwargs"] = {"enable_thinking": enable_thinking}
 
         has_fallback_left = m_idx < len(models_to_try) - 1
 
         for attempt in range(2):
-            payload = {
-                "systemInstruction": {"parts": [{"text": system_prompt}]},
-                "contents": [{"role": "user", "parts": parts}],
-                "generationConfig": gen_cfg,
-            }
             try:
-                resp = await client.post(
-                    url,
-                    headers={"x-goog-api-key": api_key, "Content-Type": "application/json"},
-                    json=payload,
-                )
+                resp = await client.post(NVIDIA_BASE_URL, headers=headers, json=payload)
             except httpx.HTTPError as net_err:
                 last_status, last_text = 503, str(net_err)
-                await asyncio.sleep(1.2)
+                await asyncio.sleep(1.5)
                 continue
 
             if resp.status_code == 200:
                 data = resp.json()
                 dt = time.monotonic() - t0
-                usage = data.get("usageMetadata") or {}
+                usage = data.get("usage") or {}
                 print(
                     f"--> {stage_label} ({model_name}) {dt:.2f}s | "
-                    f"in={usage.get('promptTokenCount', 0)} "
-                    f"out={usage.get('candidatesTokenCount', 0)} "
-                    f"think={usage.get('thoughtsTokenCount', 0)}"
+                    f"in={usage.get('prompt_tokens', 0)} "
+                    f"out={usage.get('completion_tokens', 0)}"
                 )
-                candidates = data.get("candidates") or []
-                if not candidates:
+                choices = data.get("choices") or []
+                if not choices:
                     return ""
-                out_parts = candidates[0].get("content", {}).get("parts") or []
-                visible = [p.get("text", "") for p in out_parts if not p.get("thought")]
-                return ("".join(visible) or "".join(p.get("text", "") for p in out_parts)).strip()
+                choice = choices[0]
+                content = ((choice.get("message") or {}).get("content") or "").strip()
+                if content:
+                    return content
+                last_status = 502
+                last_text = f"Empty content (finish_reason={choice.get('finish_reason')})"
+                if attempt == 0 and payload.get("max_tokens", 4096) < 8192:
+                    payload["max_tokens"] = 8192
+                    payload.pop("reasoning_effort", None)
+                    payload["chat_template_kwargs"] = {"enable_thinking": False}
+                    continue
+                break
 
             last_status, last_text = resp.status_code, resp.text[:400]
 
-            if resp.status_code == 400 and "thinkingConfig" in gen_cfg:
-                gen_cfg.pop("thinkingConfig", None)
+            if resp.status_code in (401, 403):
+                raise HTTPException(
+                    status_code=resp.status_code,
+                    detail=(
+                        f"NVIDIA NIM rejected NVIDIA_API_KEY (HTTP {resp.status_code}). "
+                        "Confirm it is a build.nvidia.com nvapi- key and Public API Endpoints are enabled."
+                    ),
+                )
+
+            if resp.status_code == 400 and (
+                "reasoning_effort" in payload or "chat_template_kwargs" in payload
+            ):
+                payload.pop("reasoning_effort", None)
+                payload.pop("chat_template_kwargs", None)
                 continue
 
             if resp.status_code == 429:
@@ -994,15 +951,18 @@ async def _llm_chat(
                 await asyncio.sleep(wait_s)
                 continue
 
-            if resp.status_code == 503:
-                await asyncio.sleep(1.2 * (attempt + 1))
+            if resp.status_code in (502, 503, 504):
+                await asyncio.sleep(1.5 * (attempt + 1))
                 continue
 
-            print(f"--> {stage_label} ({model_name}) HTTP {resp.status_code}; trying next model...")
+            print(f"--> {stage_label} ({model_name}) HTTP {resp.status_code}: {last_text}")
             break
 
     if raise_on_error:
-        raise HTTPException(status_code=last_status, detail=f"{stage_label} ({last_status}): {last_text}")
+        raise HTTPException(
+            status_code=last_status,
+            detail=f"{stage_label} ({last_status}): {last_text}",
+        )
     return ""
 
 
@@ -1031,7 +991,6 @@ def _crop_single_line_images(orig_img: Image.Image, lines: list, line_id: int) -
     y1, y2 = round(target["ymin"] * h / 1000), round(target["ymax"] * h / 1000)
     x1, x2 = round(target["xmin"] * w / 1000), round(target["xmax"] * w / 1000)
 
-    # Slightly wider vertical padding absorbs minor Vision box_2d drift
     pad_y = max(24, round((y2 - y1) * 0.42))
     top_limit = 0
     if idx > 0:
@@ -1228,11 +1187,14 @@ def _try_parse_llm_json(raw_text: str) -> Optional[dict]:
 
 def parse_llm_json(raw_text: str) -> dict:
     if not raw_text or not raw_text.strip():
-        raise HTTPException(status_code=500, detail="Gemini returned an empty reply. Check GEMINI_API_KEY and quota.")
+        raise HTTPException(
+            status_code=500,
+            detail="NVIDIA NIM returned an empty reply. Check NVIDIA_API_KEY and model availability.",
+        )
     parsed = _try_parse_llm_json(raw_text)
     if parsed is not None:
         return parsed
-    print("--> RAW GEMINI REPLY (NOT JSON):\n", raw_text)
+    print("--> RAW NVIDIA NIM REPLY (NOT JSON):\n", raw_text)
     raise HTTPException(status_code=500, detail=f"Model did not return valid JSON. Raw reply: {raw_text.strip()[:250]}")
 
 
@@ -1289,7 +1251,7 @@ async def _run_stage15(
         f"Verify every computational/mathematical line of this student's work:{note}\n\n{transcription}",
         max_tokens=4096,
         thinking_level="LOW",
-        stage_label="Gemini Stage 1.5",
+        stage_label="NVIDIA NIM Stage 1.5",
     )
     if not s15_raw:
         return ""
@@ -1303,7 +1265,7 @@ async def _run_stage15(
         f"Your verification script failed with `{err}`.\nFix it and cover every step line:\n\n{transcription}",
         max_tokens=4096,
         thinking_level="LOW",
-        stage_label="Gemini Stage 1.5 repair",
+        stage_label="NVIDIA NIM Stage 1.5 repair",
     )
     if not repair_raw:
         return ""
@@ -1344,7 +1306,7 @@ async def _zoom_verify_single_line(
         images=crop_b64_list,
         max_tokens=2048,
         thinking_level="LOW",
-        stage_label="Gemini Zoom",
+        stage_label="NVIDIA NIM Zoom",
     )
     if not zoomed_line:
         return transcription, False
@@ -1390,7 +1352,7 @@ async def _run_visual_recheck(
         max_tokens=2048,
         json_mode=True,
         thinking_level="LOW",
-        stage_label="Gemini Recheck R2a",
+        stage_label="NVIDIA NIM Recheck R2a",
     )
     parsed = _try_parse_json_with_key(raw, "confirmed_clean")
     print("--> Recheck R2a result:", parsed)
@@ -1410,7 +1372,7 @@ async def _run_logic_recheck(
         max_tokens=4096,
         json_mode=True,
         thinking_level="MEDIUM",
-        stage_label="Gemini Recheck R2b",
+        stage_label="NVIDIA NIM Recheck R2b",
     )
     parsed = _try_parse_json_with_key(raw, "confirmed_clean")
     print("--> Recheck R2b result:", parsed)
@@ -1519,7 +1481,7 @@ async def _run_stage2(
         max_tokens=6144,
         json_mode=True,
         thinking_level=think_lvl,
-        stage_label="Gemini Stage 2",
+        stage_label="NVIDIA NIM Stage 2",
         raise_on_error=True,
     )
     parsed = _try_parse_llm_json(content)
@@ -1535,13 +1497,13 @@ async def _run_stage2(
             max_tokens=6144,
             json_mode=True,
             thinking_level="MEDIUM",
-            stage_label="Gemini Stage 2 retry",
+            stage_label="NVIDIA NIM Stage 2 retry",
             raise_on_error=True,
         )
 
     if confirmed_error_id is not None:
         content = _enforce_confirmed_error(content, confirmed_error_id, transcription)
-    print("--> Gemini Stage 2 JSON:\n", content)
+    print("--> NVIDIA NIM Stage 2 JSON:\n", content)
     return content
 
 
@@ -1575,7 +1537,7 @@ async def call_cloud_llm(
         max_tokens=4096,
         json_mode=True,
         thinking_level="LOW",
-        stage_label="Gemini Stage 1+1.5",
+        stage_label="NVIDIA NIM Stage 1+1.5",
         raise_on_error=True,
     )
     transcription, initial_verify_code, lines = _parse_stage1_combined(raw_s1)
@@ -1963,7 +1925,6 @@ def _decode_image_bytes(raw_bytes: bytes, orig_filename: str = "") -> Image.Imag
         except Exception:
             pass
         img.load()
-        img.load()
         try:
             img = ImageOps.exif_transpose(img)
         except Exception:
@@ -1990,7 +1951,6 @@ def _prepare_upload(raw_bytes: bytes, session_id: str, orig_filename: str = "", 
         img.close()
         return None, filename, ""
 
-    # Mild contrast/sharpness boost improves handwritten exponent & fraction recognition
     ai_img = ImageEnhance.Sharpness(ImageOps.autocontrast(img, cutoff=1)).enhance(1.3)
     try:
         ai_buf = io.BytesIO()
@@ -2032,9 +1992,10 @@ def _generate_fallback_sample_jpeg() -> bytes:
 def health_check():
     return {
         "status": "ok",
-        "primary_model": GEMINI_MODEL_PRIMARY,
-        "cascade": GEMINI_MODEL_CASCADE,
-        "api_key_configured": bool(GEMINI_API_KEY or os.getenv("GEMINI_API_KEY", "").strip()),
+        "provider": "nvidia-nim",
+        "vision_model": NVIDIA_VISION_MODEL,
+        "text_model": NVIDIA_TEXT_MODEL,
+        "api_key_configured": bool(NVIDIA_API_KEY or os.getenv("NVIDIA_API_KEY", "").strip()),
         "ram_mode": "render-512mb-vision",
     }
 
@@ -2050,31 +2011,47 @@ def get_sample_sheet():
 
 @app.post("/api/check")
 async def check_work(file: UploadFile = File(...), language: str = Form("en-GB")):
-    async with _CHECK_LOCK:
-        session_id = str(uuid.uuid4())
+    try:
+        await asyncio.wait_for(_CHECK_LOCK.acquire(), timeout=20.0)
+    except asyncio.TimeoutError:
+        raise HTTPException(
+            status_code=503,
+            detail="Another sheet is currently being checked. Please try again in a few seconds.",
+        )
+
+    session_id = str(uuid.uuid4())
+    img: Optional[Image.Image] = None
+    try:
         raw_bytes = await file.read()
         cache_key = (hashlib.sha256(raw_bytes).hexdigest(), language)
         cached = _cache_get(cache_key)
-        img: Optional[Image.Image] = None
 
-        try:
-            if cached is not None:
-                _, filename, _ = await asyncio.to_thread(_prepare_upload, raw_bytes, session_id, file.filename or "", False)
-                del raw_bytes
-                lines, raw_text, verification_out = cached
-                print("--> Cache HIT! Returned instant verified result.")
-            else:
-                _sympy_worker.close()  # ensure max free RAM before image decode
-                img, filename, b64 = await asyncio.to_thread(_prepare_upload, raw_bytes, session_id, file.filename or "", True)
-                del raw_bytes
-                raw_text, verification_out, lines = await call_cloud_llm(b64, orig_img=img, language=language)
-                if _try_parse_llm_json(raw_text) is not None:
-                    _cache_put(cache_key, (lines, raw_text, verification_out))
-        finally:
-            if img is not None:
-                img.close()
+        if cached is not None:
+            _, filename, _ = await asyncio.to_thread(_prepare_upload, raw_bytes, session_id, file.filename or "", False)
+            del raw_bytes
+            lines, raw_text, verification_out = cached
+            print("--> Cache HIT! Returned instant verified result.")
+        else:
             _sympy_worker.close()
-            gc.collect()
+            img, filename, b64 = await asyncio.to_thread(_prepare_upload, raw_bytes, session_id, file.filename or "", True)
+            del raw_bytes
+            raw_text, verification_out, lines = await asyncio.wait_for(
+                call_cloud_llm(b64, orig_img=img, language=language),
+                timeout=120.0,
+            )
+            if _try_parse_llm_json(raw_text) is not None:
+                _cache_put(cache_key, (lines, raw_text, verification_out))
+    except asyncio.TimeoutError:
+        raise HTTPException(
+            status_code=504,
+            detail="Verification timed out. Please retry with a clearer or smaller photo.",
+        )
+    finally:
+        if img is not None:
+            img.close()
+        _sympy_worker.close()
+        gc.collect()
+        _CHECK_LOCK.release()
 
     result = parse_llm_json(raw_text)
     has_error = bool(result.get("has_error", False))
@@ -2152,9 +2129,14 @@ async def submit_answers(req: SubmitRequest):
         if len(problems) < 2:
             raise HTTPException(status_code=400, detail="This session has no practice problems.")
 
-    q1_ok, q1_hint, q2_ok, q2_hint, q1_attempts, q2_attempts = await asyncio.to_thread(
-        _grade_pair, row_dict, problems, req.answer_1, req.answer_2
-    )
+    try:
+        q1_ok, q1_hint, q2_ok, q2_hint, q1_attempts, q2_attempts = await asyncio.to_thread(
+            _grade_pair, row_dict, problems, req.answer_1, req.answer_2
+        )
+    finally:
+        _sympy_worker.close()
+        gc.collect()
+
     both_correct = q1_ok and q2_ok
     mastery_updated, already_unlocked = False, bool(row_dict.get("unlocked"))
 
@@ -2220,7 +2202,7 @@ async def practice_skill(req: PracticeSkillRequest):
     raw_content = await _llm_chat(
         _get_http_client(), DRILL_PROMPT, user_prompt,
         max_tokens=4096, json_mode=True, thinking_level="LOW",
-        stage_label="Gemini drill generation", raise_on_error=True,
+        stage_label="NVIDIA NIM drill generation", raise_on_error=True,
     )
     parsed = _try_parse_json_with_key(raw_content, "practice_problems")
     problems = _sanitize_practice_problems(parsed.get("practice_problems") if parsed else [])
@@ -2258,9 +2240,14 @@ async def submit_drill(req: SubmitDrillRequest):
         if len(problems) < 2:
             raise HTTPException(status_code=400, detail="Drill session has no problems.")
 
-    q1_ok, q1_hint, q2_ok, q2_hint, q1_attempts, q2_attempts = await asyncio.to_thread(
-        _grade_pair, drill, problems, req.answer_1, req.answer_2
-    )
+    try:
+        q1_ok, q1_hint, q2_ok, q2_hint, q1_attempts, q2_attempts = await asyncio.to_thread(
+            _grade_pair, drill, problems, req.answer_1, req.answer_2
+        )
+    finally:
+        _sympy_worker.close()
+        gc.collect()
+
     both_correct, gain = q1_ok and q2_ok, 0.0
 
     with get_conn() as conn:
