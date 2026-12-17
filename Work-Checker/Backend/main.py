@@ -181,7 +181,7 @@ Perform BOTH tasks in ONE JSON response:
   - "text": Transcribe the line VERBATIM as plain text/LaTeX (or exact code).
     * Skip blank margins. If a top line is only a page header, date, or title, label it "(header)" rather than merging it into line 1's problem statement.
     * Inspect EVERY glyph with extreme care: stacked fractions, exponents (including powers on parenthesized expressions or fractions), inverse superscripts (^{-1} vs no ^{-1}), primes (', ''), subscripts, radicals, integration/summation bounds, +/- signs, decimal points, chemical subscripts/charges, physical units, and code operators (=, ==, <=, <, indentation).
-    * Use notation established in the given statement and earlier lines to disambiguate similar handwritten glyphs (e.g. 2 vs z, x vs alpha, 1 vs l, 5 vs s, t vs +, u vs v, n vs h).
+    * Use notation and handwriting style established in the given statement and other lines to disambiguate confusable handwritten glyphs (e.g. open-top 4 vs 5/h/9, 2 vs z, x vs alpha, 1 vs 7/l, 0 vs 6, 5 vs s, t vs +, u vs v, n vs h).
     * NEVER silently auto-correct a student's mistake! If the student omitted ^{-1}, dropped a sign, used the wrong coefficient, mis-balanced an equation, or wrote an off-by-one loop bound, transcribe EXACTLY what is on the page.
   - "box_2d": Return the tight 2D bounding box [ymin, xmin, ymax, xmax] as integers from 0 to 1000 relative to the full image (top-left is [0, 0], bottom-right is [1000, 1000]) enclosing the FULL horizontal width and vertical height (including full stacked fractions, exponents, and arrows) of ONLY that specific line, so a red underline lands cleanly right beneath it.
 
@@ -231,11 +231,12 @@ VERIFY_PROMPT = (
 )
 
 ZOOM_LINE_PROMPT = (
-    "You are verifying ONE zoomed-in line from a student's handwritten or typed STEM/CS work against a rough full-page transcription.\n"
+    "You are performing a careful, independent transcription of ONE zoomed-in line from a student's handwritten or typed STEM/CS work.\n"
     "If two images are provided, Image 1 is the LEFT half and Image 2 is the RIGHT half of the same line with overlap (do not duplicate overlapped symbols).\n"
-    "Use the surrounding notation context to disambiguate lookalike handwritten glyphs, keep intact parts untouched, and fix ONLY genuinely misread digits, fractions, exponents, inverse superscripts (^{-1}), primes, subscripts, radicals, signs, units, or code operators.\n"
-    "NEVER drop the beginning or end of the line, and NEVER correct the student's actual mathematical/scientific/coding mistake.\n"
-    "Output ONLY the single verified line (no line number prefix, no commentary, no $$ wrapper)."
+    "Read the actual ink strokes directly from the cropped image(s)—do NOT guess from memory. "
+    "Pay special attention to visually confusable handwritten glyphs (such as open-top 4 vs 5/h/9, 2 vs z, 1 vs 7/l, 0 vs 6, minus vs equals, exponents, inverse superscripts ^{-1}, primes, fractions, radicals, units, and code operators). "
+    "Use the surrounding notation context ONLY to calibrate the student's handwriting style and symbol names—NEVER fix a genuine mathematical, scientific, or coding error.\n"
+    "Output ONLY the single verbatim transcribed line (no line number prefix, no commentary, no $$ wrapper)."
 )
 
 SYSTEM_PROMPT = """You are a strict, authoritative STEM and Computer Science grader and Socratic tutor. Output ONLY valid JSON.
@@ -975,7 +976,10 @@ async def _llm_chat(
         m for m in ordered if _MODEL_COOLDOWN_UNTIL.get(m, 0.0) > now
     ]
 
-    enable_thinking = NVIDIA_ENABLE_THINKING and (thinking_level or "LOW").upper() in ("MEDIUM", "HIGH")
+    enable_thinking = (
+        (thinking_level or "LOW").upper() == "HIGH"
+        or (NVIDIA_ENABLE_THINKING and (thinking_level or "LOW").upper() == "MEDIUM")
+    )
     headers = {
         "Authorization": f"Bearer {api_key}",
         "Content-Type": "application/json",
@@ -1155,6 +1159,8 @@ def _normalize_line_boxes(parsed_entries: List[dict]) -> List[dict]:
             xmin, ymin, xmax, ymax = a, b, c, d
         else:
             ymin, xmin, ymax, xmax = a, b, c, d
+        if "(header)" in (e.get("text") or "").lower() and (ymax - ymin) > 400:
+            continue
         e["ymin"], e["xmin"], e["ymax"], e["xmax"] = ymin, xmin, ymax, xmax
     return parsed_entries
 
@@ -1475,11 +1481,13 @@ async def _zoom_verify_single_line(
         if len(crop_b64_list) == 2
         else ""
     )
+    # Blind re-read (omit old_line) to prevent VLM anchoring bias on its own OCR mistake
     zoom_user_msg = (
-        f"{split_note}Problem notation context: {_build_notation_context(transcription, target_id)}\n"
-        f"Rough full-page read of Line [{target_id}]: {old_line}\n"
-        "Verify every symbol, fraction, exponent, inverse/prime notation, radical, unit, and sign against the zoomed image(s). "
-        "Keep intact parts and fix ONLY misread symbols. Output ONLY the single verified line."
+        f"{split_note}Surrounding sheet context (for variable/symbol names only): "
+        f"{_build_notation_context(transcription, target_id)}\n"
+        "Transcribe ONLY the single line shown in the zoomed image(s) verbatim from the actual ink strokes. "
+        "Inspect handwritten digits, exponents, signs, fractions, inverses ^{-1}, and operators closely. "
+        "Output ONLY the single line."
     )
     zoomed_line = await _llm_chat(
         client,
@@ -1487,7 +1495,7 @@ async def _zoom_verify_single_line(
         zoom_user_msg,
         images=crop_b64_list,
         max_tokens=2048,
-        thinking_level="LOW",
+        thinking_level="HIGH",
         stage_label="NVIDIA NIM Zoom",
     )
     if not zoomed_line:
