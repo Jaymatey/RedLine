@@ -1969,7 +1969,15 @@ def resolve_error_bbox(result: dict, lines: list):
     valid = [ln for ln in (lines or []) if ln.get("ymin") is not None]
     if not valid:
         return None
-    by_id = {ln["id"]: ln for ln in valid}
+
+    # Never underline page headers or the given problem statement (line 1) when step lines exist
+    step_lines = [
+        ln for ln in valid
+        if ln["id"] >= 2 and "(header)" not in (ln.get("text") or "").lower()
+    ]
+    pool = step_lines or valid
+    by_id = {ln["id"]: ln for ln in pool}
+
     raw_ids = result.get("error_line_ids")
     if raw_ids is None and result.get("error_line_id") is not None:
         raw_ids = [result["error_line_id"]]
@@ -1989,13 +1997,13 @@ def resolve_error_bbox(result: dict, lines: list):
         target = normalize_text(raw_target)
         if target:
             picked = [
-                ln for ln in valid
+                ln for ln in pool
                 if normalize_text(ln["text"]) == target or (len(target) >= 4 and target in normalize_text(ln["text"]))
             ]
         if not picked:
             t_tokens = set(_RE_ALNUM_TOKENS.findall(raw_target.lower()))
             best_ln, best_score = None, 0.0
-            for ln in valid:
+            for ln in pool:
                 l_tokens = set(_RE_ALNUM_TOKENS.findall(ln["text"].lower()))
                 if l_tokens and t_tokens:
                     score = len(t_tokens & l_tokens) / max(len(t_tokens), len(l_tokens))
@@ -2005,10 +2013,8 @@ def resolve_error_bbox(result: dict, lines: list):
                 picked = [best_ln]
 
     if not picked:
-        non_header = [ln for ln in valid if "(header)" not in (ln.get("text") or "").lower()]
-        pool = non_header or valid
         if isinstance(raw_ids, list):
-            req_nums = [int(n) for item in raw_ids for n in re.findall(r"\d+", str(item))]
+            req_nums = [int(n) for item in raw_ids for n in re.findall(r"\d+", str(item)) if int(n) >= 2]
             if req_nums:
                 target_id = req_nums[0]
                 picked = [min(pool, key=lambda ln: abs(ln["id"] - target_id))]
@@ -2360,6 +2366,12 @@ async def check_work(file: UploadFile = File(...), language: str = Form("en-GB")
     result = parse_llm_json(raw_text)
     has_error = bool(result.get("has_error", False))
     error_bbox = resolve_error_bbox(result, lines) if has_error else None
+    print(
+        "--> BBOX DEBUG:",
+        "error_line_ids=", result.get("error_line_ids"),
+        "resolved=", error_bbox,
+        "lines=", [(ln["id"], ln.get("ymin"), ln.get("ymax")) for ln in (lines or [])],
+    )
     practice_problems = (
         _sanitize_practice_problems(result.get("practice_problems"), result.get("subject") or "Mathematics")
         if has_error
