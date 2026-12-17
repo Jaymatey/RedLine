@@ -42,21 +42,21 @@ except ImportError:
 
 # ---------------------------------------------------------------------------
 # NVIDIA NIM Configuration (only NVIDIA_API_KEY is required)
-# Vision cascade: Kimi K3.1 Pro -> Nemotron 3.5 Super VL 120B
-# Text cascade:   Kimi K3.1 Pro -> Nemotron 3 Ultra 550B -> Nemotron 3.5 Super VL 120B
+# Vision cascade: Nemotron 3.5 Super VL 120B -> Qwen 4 35B VL
+# Text cascade:   Nemotron 3.5 Super VL 120B -> Nemotron 3 Ultra 550B
 # ---------------------------------------------------------------------------
 NVIDIA_API_KEY = os.getenv("NVIDIA_API_KEY", "").strip()
 NVIDIA_BASE_URL = os.getenv(
     "NVIDIA_BASE_URL", "https://integrate.api.nvidia.com/v1/chat/completions"
 ).strip()
 NVIDIA_VISION_MODEL = os.getenv(
-    "NVIDIA_VISION_MODEL", "moonshotai/kimi-k3.1-pro"
+    "NVIDIA_VISION_MODEL", "nvidia/nemotron-3.5-super-vl-120b-a12b"
 ).strip()
 NVIDIA_TEXT_MODEL = os.getenv(
-    "NVIDIA_TEXT_MODEL", "moonshotai/kimi-k3.1-pro"
+    "NVIDIA_TEXT_MODEL", "nvidia/nemotron-3.5-super-vl-120b-a12b"
 ).strip()
 NVIDIA_VISION_FALLBACK = os.getenv(
-    "NVIDIA_VISION_FALLBACK", "nvidia/nemotron-3.5-super-vl-120b-a12b"
+    "NVIDIA_VISION_FALLBACK", "qwen/qwen4-35b-a3b"
 ).strip()
 NVIDIA_TEXT_FALLBACK = os.getenv(
     "NVIDIA_TEXT_FALLBACK", "nvidia/nemotron-3-ultra-550b-a55b"
@@ -82,13 +82,13 @@ ALLOWED_ORIGINS = [
     o.strip() for o in os.getenv("ALLOWED_ORIGINS", "*").split(",") if o.strip()
 ]
 
-# Memory & image guardrails tuned for Render Free (512 MB RAM)
+# Memory & image guardrails tuned for Render Free (512 MB RAM, 0.1 vCPU)
 MAX_UPLOAD_BYTES = 10 * 1024 * 1024
 MAX_FULL_IMAGE_DIM = 1200
 MAX_ZOOM_CROP_WIDTH = 960
 MAX_CACHE_ENTRIES = 6
 MAX_STORED_UPLOADS = 15
-SYMPY_WORKER_MAX_CALLS = 10
+SYMPY_WORKER_MAX_CALLS = 15
 
 LANGUAGE_INSTRUCTIONS = {
     "en-GB": "Use British English spelling and terminology (e.g. 'factorise', 'brackets', 'centre').",
@@ -175,58 +175,40 @@ _RE_NON_ANSWER = re.compile(r"^(?:proved|proven|qed|q\.e\.d\.|shown|verified|tru
 # Universal STEM Prompts (Domain-General, Neuro-Symbolic Grounded)
 # ---------------------------------------------------------------------------
 STAGE1_COMBINED_PROMPT = """You are reading a student's handwritten or typed STEM or Computer Science solution sheet from top to bottom.
-Perform BOTH tasks in ONE JSON response:
+Your ONLY job is accurate verbatim transcription and tight line bounding boxes in ONE JSON response:
 
-1. "lines": Segment EVERY distinct horizontal step/line in strict top-to-bottom order as sequential integers id = 1, 2, 3, ...
-  - "text": Transcribe the line VERBATIM as plain text/LaTeX (or exact code).
-    * Skip blank margins. If a top line is only a page header, date, or title, label it "(header)" rather than merging it into line 1's problem statement.
-    * Inspect EVERY glyph with extreme care: stacked fractions, exponents (including powers on parenthesized expressions or fractions), inverse superscripts (^{-1} vs no ^{-1}), primes (', ''), subscripts, radicals, integration/summation bounds, +/- signs, decimal points, chemical subscripts/charges, physical units, and code operators (=, ==, <=, <, indentation).
-    * Use notation and handwriting style established in the given statement and other lines to disambiguate confusable handwritten glyphs (e.g. open-top 4 vs 5/h/9, 2 vs z, x vs alpha, 1 vs 7/l, 0 vs 6, 5 vs s, t vs +, u vs v, n vs h).
-    * NEVER silently auto-correct a student's mistake! If the student omitted ^{-1}, dropped a sign, used the wrong coefficient, mis-balanced an equation, or wrote an off-by-one loop bound, transcribe EXACTLY what is on the page.
-  - "box_2d": Return the tight 2D bounding box [ymin, xmin, ymax, xmax] as integers from 0 to 1000 relative to the full image (top-left is [0, 0], bottom-right is [1000, 1000]) enclosing the FULL horizontal width and vertical height (including full stacked fractions, exponents, and arrows) of ONLY that specific line, so a red underline lands cleanly right beneath it.
-
-2. "verify_code": Write ONE compact Python 3 SymPy verification snippet covering EVERY computational/mathematical step line 2..N (skip headers, problem statement restatements unless needed as given, and prose-only connective sentences like "differentiating both sides").
-Already pre-imported (do NOT redefine): sp, math, single-letter Latin/Greek symbols (alpha, beta, gamma, delta, theta, phi, psi, omega, lam, mu, rho, sigma), trig/inverse-trig (sin, cos, tan, cot, sec, csc, asin, acos, atan, acot, asec, acsc, arcsin, arccos, arctan, arccot), hyperbolic (sinh, cosh, tanh), log, ln, sqrt, exp, pi, E, Rational, Abs, diff, integrate, limit, oo, factorial, binomial, and 5 helpers:
-- Indefinite integrals (NEVER integrate manually; let SymPy differentiate):
-  verify_integral(original_integrand, {2: ('integral', e2), 3: ('result', e3), ...}, var=x)
-- Explicit derivatives (single function y = f(x)):
-  verify_derivative(original_expr, {2: e2, 3: e3, ...}, var=x)
-- Algebraic/trig/symbolic simplifications, identities, symbolic Physics derivations:
-  verify_equiv(target_expr, {2: e2, 3: e3, ...})
-- Equations, solving, substitution chains, implicit differentiation, proofs (LHS = RHS):
-  verify_equations(subs_dict, {1: (given_lhs, given_rhs), 2: (lhs2, rhs2), ...})
-  * CRITICAL FOR verify_equations:
-    (a) ALWAYS include the original given equation as key 1 (or pass given=(given_lhs, given_rhs)) so the harness validates your test point first.
-    (b) subs_dict MUST mathematically satisfy the given relation and any variable substitutions (choose real free-variable values in the valid domain and COMPUTE every dependent variable/parameter from them — NEVER assign independent arbitrary values to constrained parameters).
-    (c) If ONE line contains multiple chained equations (e.g. "A = B => C = D"), pass a LIST of pairs for that line: k: [(lhs1, rhs1), (lhs2, rhs2)] so EVERY claim on that line is verified.
-    (d) Translate inverse functions literally (e.g. cot^{-1}(a) -> acot(a), whereas cot(a) -> cot(a) — NEVER fix a missing ^{-1}).
-- Numeric Physics/Chemistry (kinematics, forces, circuits, thermodynamics, stoichiometry, pH, molarity), definite integrals/limits, combinatorics, probability, and CS execution/loop/recursion traces:
-  verify_values({2: (student_val, true_val), ...})
-- Purely conceptual prose with nothing verifiable: set "verify_code" to "SKIP".
-
-STRICT CODE RULES:
-- Use ONE single helper call covering ALL computational step lines from 2 through N in one dictionary (never omit the final line N).
-- NEVER compare a student step against itself or modify the student's expression to match the right answer.
-- Plain integer dictionary keys (1, 2, 3, ...), literal student expressions, Rational(p, q) for fractions, ** for powers, zero comments.
+- "lines": Segment EVERY distinct horizontal problem/step line in strict top-to-bottom order as sequential integers id = 1, 2, 3, ...
+  * IGNORE blank margins and printed notebook metadata ("Date", "Page", page numbers) completely — do NOT create a "(header)" line.
+  * NEVER skip or hide the question/problem statement! Any top line stating the task (e.g. starting with Q, Q1, Question, Find, Solve, Prove, Differentiate, Integrate, Evaluate, Calculate, Given, If, etc.) MUST be transcribed verbatim as id = 1.
+  * "text": Transcribe each line VERBATIM as plain text/LaTeX (or exact code).
+    - Inspect EVERY glyph with extreme care: stacked fractions, exponents (including powers on parenthesized expressions or fractions), inverse superscripts (^{-1} vs no ^{-1}), primes (', ''), subscripts, radicals, integration/summation bounds, +/- signs, decimal points, chemical subscripts/charges, physical units, and code operators (=, ==, <=, <, indentation).
+    - Calibrate the student's handwriting style across ALL lines (especially the problem statement at line 1 and the boxed/final line) to disambiguate confusable handwritten glyphs (e.g. open-top 4 vs 5/h/9, 2 vs z, x vs alpha, 1 vs 7/l, 0 vs 6, 5 vs s, t vs +, u vs v, n vs h).
+    - NEVER silently auto-correct a student's mistake! If the student omitted ^{-1}, dropped a sign, used the wrong coefficient, mis-balanced a chemical equation, or wrote an off-by-one loop bound, transcribe EXACTLY what is on the page.
+  * "box_2d": Return the tight 2D bounding box [ymin, xmin, ymax, xmax] as integers from 0 to 1000 relative to the full image (top-left is [0, 0], bottom-right is [1000, 1000]) enclosing the FULL horizontal width and vertical height (including full stacked fractions, exponents, and arrows) of ONLY that specific line, so a red underline lands cleanly right beneath it.
 
 Output ONLY valid JSON:
-{"lines":[{"id":1,"text":"...","box_2d":[100,120,165,640]}],"verify_code":"..."}"""
+{"lines":[{"id":1,"text":"...","box_2d":[100,120,165,640]}]}"""
 
 VERIFY_PROMPT = (
-    "Write ONE compact Python 3 verification snippet covering EVERY computational/mathematical step line [2]..[N] "
+    "Write ONE compact Python 3 SymPy verification snippet covering EVERY computational/mathematical step line [2]..[N] "
     "(plain integer keys, literal student expressions—NEVER fix student mistakes, Rational(p, q) for fractions, ** for powers, zero comments).\n"
-    "Pre-imported: sp, math, Latin/Greek symbols, trig/inverse-trig (asin..acot, arcsin..arccot), hyperbolic, log/ln/sqrt/exp/pi/E/Rational/Abs/diff/integrate/limit/oo/factorial/binomial, and 5 helpers:\n"
-    "1. Indefinite integral (let SymPy differentiate): verify_integral(integrand, {2: ('integral'|'result', expr), ...}, var=x)\n"
-    "2. Explicit derivative: verify_derivative(original_expr, {k: expr, ...}, var=x)\n"
+    "Pre-imported (do NOT redefine symbols unnecessarily): sp, math, Latin/Greek symbols (a..z, A..W, alpha..sigma), trig/inverse-trig "
+    "(sin..csc, asin..acsc, arcsin..arccsc), hyperbolic, log/ln/sqrt/exp/pi/E/Rational/Abs/diff/integrate/limit/oo/factorial/binomial, and 5 helpers:\n"
+    "1. Indefinite integral (NEVER integrate manually; let SymPy differentiate): verify_integral(integrand, {k: ('integral'|'result', expr), ...}, var=x)\n"
+    "2. Explicit derivative (single function y = f(x)): verify_derivative(original_expr, {k: expr, ...}, var=x)\n"
+    "   - Pass the RHS expression of each line verbatim; use sp.diff(...) when the student writes an unevaluated d(...)/dx.\n"
     "3. Simplification / identity / symbolic derivation: verify_equiv(target_expr, {k: expr, ...})\n"
-    "4. Equation chain / solving / substitution proof / implicit relation (LHS=RHS): verify_equations(subs_dict, {1: (given_lhs, given_rhs), 2: (lhs2, rhs2), ...})\n"
-    "   - Always include key 1 (the given relation) so subs_dict is validated.\n"
-    "   - subs_dict MUST satisfy the given relation and all substitutions: compute dependent variables/parameters from chosen free variables in the valid real domain; NEVER guess arbitrary values for constrained parameters.\n"
-    "   - If one line has multiple equations (e.g. A = B => C = D), pass a list of pairs: k: [(lhs1, rhs1), (lhs2, rhs2)].\n"
-    "   - Distinguish inverse functions (acot/asin/atan) from regular functions (cot/sin/tan) literally as written.\n"
-    "5. Numeric Physics/Chemistry, definite integrals/limits, combinatorics, CS traces: verify_values({k: (student_val, true_val), ...})\n"
+    "4. Equation chain / solving / substitution proof / implicit relation (LHS=RHS): verify_equations(subs_dict, {1: (given_lhs, given_rhs), k: (lhs_k, rhs_k), ...})\n"
+    "   - ALWAYS include key 1 (the given relation) so subs_dict is validated first.\n"
+    "   - subs_dict MUST satisfy the given relation and all substitutions: choose real free-variable values in the valid domain and COMPUTE every dependent variable/parameter from them; NEVER guess arbitrary values for constrained parameters.\n"
+    "   - If ONE line contains multiple chained equations (e.g. A = B => C = D), pass a list of pairs: k: [(lhs1, rhs1), (lhs2, rhs2)].\n"
+    "   - Translate inverse functions literally (e.g. cot^{-1}(a) -> acot(a), whereas cot(a) -> cot(a) — NEVER fix a missing ^{-1}).\n"
+    "5. Numeric Physics/Chemistry, definite integrals/limits, combinatorics, probability, CS traces: verify_values({k: (student_val, true_val), ...})\n"
     "6. Purely conceptual text with nothing computable: output ONLY SKIP.\n"
-    "CRITICAL: Use ONE single helper call covering ALL step lines through the final line N in one dict. NEVER compare a step to itself.\n"
+    "CRITICAL RULES:\n"
+    "- Every dictionary key k MUST match the EXACT [k] line number from the transcription above (NEVER renumber or shift keys).\n"
+    "- Skip prose-only connective lines (e.g. 'differentiating both sides w.r.t. x') — simply omit their key from the dict.\n"
+    "- Use ONE single helper call covering ALL computational step lines through the final line N in one dict. NEVER compare a step to itself.\n"
     "Output ONLY one fenced Python code block (or SKIP)."
 )
 
@@ -488,6 +470,8 @@ def _check_eq_pairs(pairs, subs_dict):
     return True, None, last_l, last_r
 
 def verify_equations(subs_dict, steps, given=None):
+    # Validate subs_dict against the given relation first so arbitrary test values
+    # for constrained parameters trigger automatic repair instead of false mismatches.
     if given is not None:
         g_pairs = given if isinstance(given, list) else [given]
         ok_g, _, gl, gr = _check_eq_pairs(g_pairs, subs_dict)
@@ -688,7 +672,8 @@ BANNED_VERIFY_NAMES = {
 
 class _SympyWorker:
     """Single lazily-spawned, sandboxed SymPy subprocess shared by verifier and answer grader.
-    Keeps SymPy completely out of the main FastAPI process (~110 MB RAM saved on Render 512 MB).
+    Stays warm between calls (recycled every SYMPY_WORKER_MAX_CALLS calls) so Render Free's
+    0.1 vCPU never pays a 15s cold import penalty on every sheet check.
     """
 
     def __init__(self) -> None:
@@ -925,7 +910,7 @@ def _apply_model_thinking_params(payload: dict, model_name: str, enable_thinking
     low_name = model_name.lower()
     if "nemotron-3-ultra" in low_name:
         payload["reasoning_effort"] = "medium" if enable_thinking else "none"
-    elif "super-vl" in low_name or "kimi" in low_name:
+    elif "kimi" in low_name:
         payload["reasoning_effort"] = "low" if enable_thinking else "none"
     else:
         payload["chat_template_kwargs"] = {"enable_thinking": enable_thinking}
@@ -976,10 +961,8 @@ async def _llm_chat(
         m for m in ordered if _MODEL_COOLDOWN_UNTIL.get(m, 0.0) > now
     ]
 
-    enable_thinking = (
-        (thinking_level or "LOW").upper() == "HIGH"
-        or (NVIDIA_ENABLE_THINKING and (thinking_level or "LOW").upper() == "MEDIUM")
-    )
+    lvl = (thinking_level or "LOW").upper()
+    enable_thinking = (lvl == "HIGH") or (NVIDIA_ENABLE_THINKING and lvl == "MEDIUM")
     headers = {
         "Authorization": f"Bearer {api_key}",
         "Content-Type": "application/json",
@@ -1000,8 +983,7 @@ async def _llm_chat(
         _apply_model_thinking_params(payload, model_name, enable_thinking)
 
         has_fallback_left = m_idx < len(models_to_try) - 1
-
-        req_timeout = 40.0 if has_fallback_left else 85.0
+        req_timeout = 45.0 if has_fallback_left else 85.0
 
         for attempt in range(2):
             try:
@@ -1128,6 +1110,8 @@ def _normalize_line_boxes(parsed_entries: List[dict]) -> List[dict]:
         if rb is not None:
             a, b, c, d = rb
             if c > a and d > b and (c - a) >= 6 and (d - b) >= 6:
+                if "(header)" in (e.get("text") or "").lower() and max(c - a, d - b) > 400:
+                    continue
                 valid_raw.append((e["id"], a, b, c, d))
 
     use_xyxy = False
@@ -1428,7 +1412,7 @@ async def _run_stage15(
             return out
         extra_instruction = (
             f"Your previous Python snippet failed with `{err}`. "
-            f"Fix the bug (ensure subs_dict satisfies Line [1] if using verify_equations) and verify all step lines cleanly."
+            f"Fix the bug (ensure subs_dict satisfies Line [1] if using verify_equations, and match exact [k] keys) and verify all step lines cleanly."
             f"{(' ' + extra_instruction) if extra_instruction else ''}"
         )
 
@@ -1444,13 +1428,13 @@ async def _run_stage15(
     if not s15_raw:
         return ""
     out, err = await asyncio.to_thread(run_safe_python_verifier, s15_raw)
-    if (out and not err) or (not err) or initial_code:
+    if (out and not err) or (not err) or "TimeoutError" in err or initial_code:
         return out
 
     repair_raw = await _llm_chat(
         client,
         VERIFY_PROMPT,
-        f"Your verification script failed with `{err}`.\nFix it and cover every step line cleanly:\n\n{transcription}",
+        f"Your verification script failed with `{err}`.\nFix it (match exact [k] line numbers, and derive dependent parameters cleanly if using verify_equations):\n\n{transcription}",
         max_tokens=4096,
         thinking_level="LOW",
         stage_label="NVIDIA NIM Stage 1.5 repair",
@@ -1481,7 +1465,7 @@ async def _zoom_verify_single_line(
         if len(crop_b64_list) == 2
         else ""
     )
-    # Blind re-read (omit old_line) to prevent VLM anchoring bias on its own OCR mistake
+    # Blind re-read (omit old_line) with thinking enabled to prevent VLM anchoring bias on its own OCR error
     zoom_user_msg = (
         f"{split_note}Surrounding sheet context (for variable/symbol names only): "
         f"{_build_notation_context(transcription, target_id)}\n"
@@ -1494,7 +1478,7 @@ async def _zoom_verify_single_line(
         ZOOM_LINE_PROMPT,
         zoom_user_msg,
         images=crop_b64_list,
-        max_tokens=2048,
+        max_tokens=4096,
         thinking_level="HIGH",
         stage_label="NVIDIA NIM Zoom",
     )
@@ -1728,34 +1712,34 @@ async def call_cloud_llm(
     client = _get_http_client()
     img_size = orig_img.size if orig_img is not None else None
 
-    # STAGE 1 + 1.5 COMBINED: Single Vision pass transcribes lines, returns tight box_2d, and writes SymPy script
+    # STAGE 1: Focused Vision pass with thinking enabled -> verbatim lines + tight box_2d
     raw_s1 = await _llm_chat(
         client,
         STAGE1_COMBINED_PROMPT,
-        "Segment every line top-to-bottom with tight [ymin, xmin, ymax, xmax] box_2d (0-1000), transcribe verbatim, and write the SymPy verify_code.",
+        "Segment every problem and step line top-to-bottom (id=1, 2, ...) with tight [ymin, xmin, ymax, xmax] box_2d (0-1000) and transcribe verbatim. Never hide the question line as a header.",
         images=[raw_b64_image],
-        max_tokens=4096,
+        max_tokens=8192,
         json_mode=True,
-        thinking_level="LOW",
-        stage_label="NVIDIA NIM Stage 1+1.5",
+        thinking_level="HIGH",
+        stage_label="NVIDIA NIM Stage 1",
         raise_on_error=True,
     )
     transcription, initial_verify_code, lines = _parse_stage1_combined(raw_s1, img_size=img_size)
     complexity = _estimate_complexity(transcription)
     print(f"--> Stage 1 detected {len(lines)} lines (complexity={complexity}):\n", transcription)
 
-    # Execute SymPy verification immediately (with automatic self-healing retry if script/subs_dict errors)
+    # STAGE 1.5: Dedicated SymPy verification on the finalized [1]..[N] transcription
     verification_out = await _run_stage15(client, transcription, initial_code=initial_verify_code)
-    used_independent_verifier = not bool(initial_verify_code)
     if verification_out:
         print("--> Stage 1.5 Python verification:\n", verification_out)
     else:
         print("--> Stage 1.5: Skipped (conceptual or non-executable)")
 
-    # STAGE 1.75: Always Zoom-Verify the FIRST SymPy MISMATCH AND double-check against script translation bugs
+    # STAGE 1.75: Blind, thinking-enabled Zoom-Verify on the FIRST SymPy MISMATCH to eliminate OCR false positives
     checked_zoom: Set[int] = set()
+    checked_line1_zoom = False
     confirmed_bad_id: Optional[int] = None
-    while orig_img is not None and lines and verification_out and len(checked_zoom) < 2:
+    while orig_img is not None and lines and verification_out and len(checked_zoom) < 3:
         bad_id = _find_first_mismatch_line(verification_out)
         if bad_id is None or bad_id in checked_zoom:
             break
@@ -1763,32 +1747,22 @@ async def call_cloud_llm(
 
         updated, changed = await _zoom_verify_single_line(client, orig_img, lines, transcription, bad_id)
         if not changed:
-            # Guardrail: before trusting a Stage-1 inline script mismatch, run one independent
-            # text-only verification pass so a sloppy Stage-1 translation never causes a false positive.
-            if not used_independent_verifier:
-                used_independent_verifier = True
-                recheck_ver = await _run_stage15(
-                    client,
-                    transcription,
-                    extra_instruction=(
-                        f"Independently re-verify ALL steps 2..N carefully (especially Line [{bad_id}]). "
-                        "If using verify_equations, include key 1 (the given relation) and derive dependent parameters cleanly."
-                    ),
-                )
-                if recheck_ver:
-                    verification_out = recheck_ver
-                    print("--> Independent Stage 1.5 re-check:\n", verification_out)
-                    new_bad = _find_first_mismatch_line(verification_out)
-                    if new_bad is None:
-                        print(f"--> Independent verifier cleared Line [{bad_id}]; continuing.")
-                        break
-                    if new_bad != bad_id:
+            # If the very first step (Line [2]) mismatches Line [1], zoom-verify Line [1] once
+            # to ensure a misread problem statement isn't causing every subsequent step to mismatch.
+            if bad_id == 2 and not checked_line1_zoom:
+                checked_line1_zoom = True
+                upd1, chg1 = await _zoom_verify_single_line(client, orig_img, lines, transcription, 1)
+                if chg1:
+                    ver1 = await _run_stage15(client, upd1)
+                    if ver1:
+                        transcription, verification_out = upd1, ver1
+                        print("--> Zoom fixed Line [1]; re-verified:\n", verification_out)
+                        checked_zoom.discard(bad_id)
                         continue
             print(f"--> Zoom confirmed Line [{bad_id}] error; early-exiting.")
             confirmed_bad_id = bad_id
             break
 
-        used_independent_verifier = True
         new_ver = await _run_stage15(client, updated)
         if new_ver and _line_is_match(new_ver, bad_id):
             transcription, verification_out = updated, new_ver
@@ -1796,7 +1770,10 @@ async def call_cloud_llm(
         else:
             if new_ver:
                 transcription, verification_out = updated, new_ver
-            confirmed_bad_id = _find_first_mismatch_line(verification_out) or bad_id
+            next_bad = _find_first_mismatch_line(verification_out)
+            if next_bad is not None and next_bad != bad_id and next_bad not in checked_zoom:
+                continue
+            confirmed_bad_id = next_bad or bad_id
             print(f"--> Confirmed error on Line [{confirmed_bad_id}]; early-exiting.")
             break
 
@@ -1805,7 +1782,7 @@ async def call_cloud_llm(
         if remaining_bad is not None and (remaining_bad in checked_zoom or orig_img is None or not lines):
             confirmed_bad_id = remaining_bad
 
-    # EARLY EXIT: Error proven by SymPy + Zoom-Verify -> fast Stage 2 JSON
+    # EARLY EXIT: Error proven by SymPy + blind Zoom-Verify -> Stage 2 JSON
     if confirmed_bad_id is not None:
         content = await _run_stage2(
             client, transcription, verification_out, confirmed_error_id=confirmed_bad_id, language=language
@@ -2468,7 +2445,6 @@ async def submit_answers(req: SubmitRequest):
             _grade_pair, row_dict, problems, req.answer_1, req.answer_2
         )
     finally:
-        _sympy_worker.close()
         gc.collect()
 
     both_correct = q1_ok and q2_ok
@@ -2582,7 +2558,6 @@ async def submit_drill(req: SubmitDrillRequest):
             _grade_pair, drill, problems, req.answer_1, req.answer_2
         )
     finally:
-        _sympy_worker.close()
         gc.collect()
 
     both_correct, gain = q1_ok and q2_ok, 0.0
