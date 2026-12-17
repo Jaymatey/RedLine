@@ -725,16 +725,18 @@ class _SympyWorker:
             self._kill_locked()
 
     def _exchange_locked(self, payload: dict, timeout: float) -> Optional[dict]:
-        if self._proc is None or self._proc.poll() is not None:
+        cold_start = self._proc is None or self._proc.poll() is not None
+        if cold_start:
             self._proc = self._spawn()
         proc = self._proc
+        wait_timeout = (timeout + 25.0) if cold_start else timeout
         try:
             assert proc.stdin is not None and proc.stdout is not None
             proc.stdin.write(json.dumps(payload) + "\n")
             proc.stdin.flush()
-            ready, _, _ = select.select([proc.stdout], [], [], timeout)
+            ready, _, _ = select.select([proc.stdout], [], [], wait_timeout)
             if not ready:
-                print("--> SymPy timed out; recycling worker.")
+                print(f"--> SymPy timed out after {wait_timeout:.0f}s (cold_start={cold_start}); recycling worker.")
                 self._kill_locked()
                 return {"_timeout": True}
             line = proc.stdout.readline()
@@ -995,13 +997,18 @@ async def _llm_chat(
 
         has_fallback_left = m_idx < len(models_to_try) - 1
 
+        req_timeout = 40.0 if has_fallback_left else 85.0
+
         for attempt in range(2):
             try:
-                resp = await client.post(NVIDIA_BASE_URL, headers=headers, json=payload)
+                resp = await client.post(
+                    NVIDIA_BASE_URL, headers=headers, json=payload, timeout=req_timeout
+                )
             except httpx.HTTPError as net_err:
                 last_status, last_text = 503, str(net_err)
-                if has_fallback_left and attempt == 0:
-                    print(f"--> {stage_label} ({model_name}) network error; failing over...")
+                _MODEL_COOLDOWN_UNTIL[model_name] = time.monotonic() + 180.0
+                if has_fallback_left:
+                    print(f"--> {stage_label} ({model_name}) network/timeout error; cooling down 3m & failing over...")
                     break
                 await asyncio.sleep(1.5)
                 continue
@@ -1065,8 +1072,9 @@ async def _llm_chat(
                 continue
 
             if resp.status_code in (502, 503, 504, 529):
+                _MODEL_COOLDOWN_UNTIL[model_name] = time.monotonic() + 180.0
                 if has_fallback_left:
-                    print(f"--> {stage_label} ({model_name}) HTTP {resp.status_code}; failing over...")
+                    print(f"--> {stage_label} ({model_name}) HTTP {resp.status_code}; cooling down 3m & failing over...")
                     break
                 await asyncio.sleep(1.5 * (attempt + 1))
                 continue
@@ -1406,12 +1414,12 @@ async def _run_stage15(
     initial_code: str = "",
 ) -> str:
     """Run SymPy verifier with 1 automatic self-healing retry if the Python snippet errors."""
-    if initial_code:
+    iif initial_code:
         out, err = await asyncio.to_thread(run_safe_python_verifier, initial_code)
         if out and not err:
             return out
-        if not err:
-            return ""
+        if not err or "TimeoutError" in err:
+            return out
         extra_instruction = (
             f"Your previous Python snippet failed with `{err}`. "
             f"Fix the bug (ensure subs_dict satisfies Line [1] if using verify_equations) and verify all step lines cleanly."
@@ -2342,7 +2350,6 @@ async def check_work(file: UploadFile = File(...), language: str = Form("en-GB")
             lines, raw_text, verification_out = cached
             print("--> Cache HIT! Returned instant verified result.")
         else:
-            _sympy_worker.close()
             img, filename, b64 = await asyncio.to_thread(_prepare_upload, raw_bytes, session_id, file.filename or "", True)
             del raw_bytes
             raw_text, verification_out, lines = await asyncio.wait_for(
@@ -2359,7 +2366,6 @@ async def check_work(file: UploadFile = File(...), language: str = Form("en-GB")
     finally:
         if img is not None:
             img.close()
-        _sympy_worker.close()
         gc.collect()
         _CHECK_LOCK.release()
 
