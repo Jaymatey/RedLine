@@ -68,11 +68,11 @@ ALLOWED_ORIGINS = [
 
 # Memory & image guardrails tuned for Render Free (512 MB RAM)
 MAX_UPLOAD_BYTES = 10 * 1024 * 1024
-MAX_FULL_IMAGE_DIM = 1440
-MAX_ZOOM_CROP_WIDTH = 1100
-MAX_CACHE_ENTRIES = 16
-MAX_STORED_UPLOADS = 30
-SYMPY_WORKER_MAX_CALLS = 25
+MAX_FULL_IMAGE_DIM = 1300
+MAX_ZOOM_CROP_WIDTH = 1000
+MAX_CACHE_ENTRIES = 6
+MAX_STORED_UPLOADS = 15
+SYMPY_WORKER_MAX_CALLS = 10
 
 LANGUAGE_INSTRUCTIONS = {
     "en-GB": "Use British English spelling and terminology (e.g. 'factorise', 'brackets', 'centre').",
@@ -683,6 +683,7 @@ _http_client: Optional[httpx.AsyncClient] = None
 _TABLE_COLS: Dict[str, Set[str]] = {}
 _MODEL_COOLDOWN_UNTIL: Dict[str, float] = {}
 _ANALYSIS_CACHE: "OrderedDict[Tuple[str, str], Tuple[list, str, str]]" = OrderedDict()
+_CHECK_LOCK = asyncio.Semaphore(1)
 
 
 def _cache_get(key: Tuple[str, str]):
@@ -1883,6 +1884,11 @@ def _decode_image_bytes(raw_bytes: bytes, orig_filename: str = "") -> Image.Imag
         raise HTTPException(status_code=400, detail="Invalid image upload: received HTML/JSON instead of an image file.")
     try:
         img = Image.open(io.BytesIO(raw_bytes))
+        try:
+            img.draft("RGB", (MAX_FULL_IMAGE_DIM, MAX_FULL_IMAGE_DIM))
+        except Exception:
+            pass
+        img.load()
         img.load()
         try:
             img = ImageOps.exif_transpose(img)
@@ -1970,28 +1976,31 @@ def get_sample_sheet():
 
 @app.post("/api/check")
 async def check_work(file: UploadFile = File(...), language: str = Form("en-GB")):
-    session_id = str(uuid.uuid4())
-    raw_bytes = await file.read()
-    cache_key = (hashlib.sha256(raw_bytes).hexdigest(), language)
-    cached = _cache_get(cache_key)
-    img: Optional[Image.Image] = None
+    async with _CHECK_LOCK:
+        session_id = str(uuid.uuid4())
+        raw_bytes = await file.read()
+        cache_key = (hashlib.sha256(raw_bytes).hexdigest(), language)
+        cached = _cache_get(cache_key)
+        img: Optional[Image.Image] = None
 
-    try:
-        if cached is not None:
-            _, filename, _ = await asyncio.to_thread(_prepare_upload, raw_bytes, session_id, file.filename or "", False)
-            del raw_bytes
-            lines, raw_text, verification_out = cached
-            print("--> Cache HIT! Returned instant verified result.")
-        else:
-            img, filename, b64 = await asyncio.to_thread(_prepare_upload, raw_bytes, session_id, file.filename or "", True)
-            del raw_bytes
-            raw_text, verification_out, lines = await call_cloud_llm(b64, orig_img=img, language=language)
-            if _try_parse_llm_json(raw_text) is not None:
-                _cache_put(cache_key, (lines, raw_text, verification_out))
-    finally:
-        if img is not None:
-            img.close()
-        gc.collect()
+        try:
+            if cached is not None:
+                _, filename, _ = await asyncio.to_thread(_prepare_upload, raw_bytes, session_id, file.filename or "", False)
+                del raw_bytes
+                lines, raw_text, verification_out = cached
+                print("--> Cache HIT! Returned instant verified result.")
+            else:
+                _sympy_worker.close()  # ensure max free RAM before image decode
+                img, filename, b64 = await asyncio.to_thread(_prepare_upload, raw_bytes, session_id, file.filename or "", True)
+                del raw_bytes
+                raw_text, verification_out, lines = await call_cloud_llm(b64, orig_img=img, language=language)
+                if _try_parse_llm_json(raw_text) is not None:
+                    _cache_put(cache_key, (lines, raw_text, verification_out))
+        finally:
+            if img is not None:
+                img.close()
+            _sympy_worker.close()
+            gc.collect()
 
     result = parse_llm_json(raw_text)
     has_error = bool(result.get("has_error", False))

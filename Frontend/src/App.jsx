@@ -1793,15 +1793,14 @@ export default function App() {
   };
 
   const compressImageForUpload = async (inputFile) => {
-    if (!inputFile || inputFile.size < 450 * 1024) return inputFile;
-    if (!/^image\/(jpeg|jpg|png|webp)$/i.test(inputFile.type || "")) return inputFile;
+    if (!inputFile || inputFile.size < 150 * 1024) return inputFile;
     return new Promise((resolve) => {
       const img = new Image();
       const objUrl = URL.createObjectURL(inputFile);
       img.onload = () => {
         URL.revokeObjectURL(objUrl);
         let { width, height } = img;
-        const maxDim = 1440;
+        const maxDim = 1200;
         if (Math.max(width, height) > maxDim) {
           const s = maxDim / Math.max(width, height);
           width = Math.round(width * s);
@@ -1815,11 +1814,11 @@ export default function App() {
         ctx.drawImage(img, 0, 0, width, height);
         canvas.toBlob(
           (blob) => {
-            if (!blob || blob.size >= inputFile.size) return resolve(inputFile);
+            if (!blob) return resolve(inputFile);
             resolve(new File([blob], "sheet.jpg", { type: "image/jpeg" }));
           },
           "image/jpeg",
-          0.86
+          0.82
         );
       };
       img.onerror = () => {
