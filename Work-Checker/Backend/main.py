@@ -1414,7 +1414,7 @@ async def _run_stage15(
     initial_code: str = "",
 ) -> str:
     """Run SymPy verifier with 1 automatic self-healing retry if the Python snippet errors."""
-    iif initial_code:
+    if initial_code:
         out, err = await asyncio.to_thread(run_safe_python_verifier, initial_code)
         if out and not err:
             return out
