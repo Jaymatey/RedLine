@@ -1,6 +1,7 @@
 import ast
 import asyncio
 import base64
+import gc
 import hashlib
 import io
 import json
@@ -20,19 +21,11 @@ from pathlib import Path
 from typing import Dict, List, Optional, Set, Tuple
 
 import httpx
-import sympy as sp
 from fastapi import FastAPI, File, Form, HTTPException, Response, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 from PIL import Image, ImageDraw, ImageEnhance, ImageFile, ImageFont, ImageOps
 from pydantic import BaseModel
-from rapidocr import RapidOCR
-from sympy.parsing.sympy_parser import (
-    convert_xor,
-    implicit_multiplication_application,
-    parse_expr,
-    standard_transformations,
-)
 
 from db import get_conn, init_db
 
@@ -65,6 +58,7 @@ GEMINI_MODEL_CASCADE = [
         "gemini-3.6-flash",
         os.getenv("GEMINI_MODEL_FAST", "gemini-3.5-flash-lite").strip(),
         "gemini-3.1-flash-lite",
+        "gemini-2.5-flash",
     )
     if m
 ]
@@ -72,10 +66,13 @@ ALLOWED_ORIGINS = [
     o.strip() for o in os.getenv("ALLOWED_ORIGINS", "*").split(",") if o.strip()
 ]
 
-# Higher resolution for maximum handwriting/superscript accuracy
+# Memory & image guardrails tuned for Render Free (512 MB RAM)
+MAX_UPLOAD_BYTES = 10 * 1024 * 1024
 MAX_FULL_IMAGE_DIM = 1440
-MAX_ZOOM_CROP_WIDTH = 1200
-MAX_CACHE_ENTRIES = 64
+MAX_ZOOM_CROP_WIDTH = 1100
+MAX_CACHE_ENTRIES = 16
+MAX_STORED_UPLOADS = 30
+SYMPY_WORKER_MAX_CALLS = 25
 
 LANGUAGE_INSTRUCTIONS = {
     "en-GB": "Use British English spelling and terminology (e.g. 'factorise', 'brackets', 'centre').",
@@ -100,28 +97,17 @@ UPLOAD_DIR = BASE_DIR / "uploads"
 UPLOAD_DIR.mkdir(exist_ok=True)
 
 _RESAMPLE_LANCZOS = getattr(Image, "Resampling", Image).LANCZOS
-CALC_TRANSFORMS = standard_transformations + (implicit_multiplication_application, convert_xor)
-
-SYMPY_LOCALS = {
-    "ln": sp.log, "log": sp.log, "sqrt": sp.sqrt, "Abs": sp.Abs, "abs": sp.Abs,
-    "sin": sp.sin, "cos": sp.cos, "tan": sp.tan, "cot": sp.cot, "sec": sp.sec, "csc": sp.csc,
-    "asin": sp.asin, "acos": sp.acos, "atan": sp.atan, "acot": sp.acot, "asec": sp.asec, "acsc": sp.acsc,
-    "arcsin": sp.asin, "arccos": sp.acos, "arctan": sp.atan, "arccot": sp.acot, "arcsec": sp.asec, "arccsc": sp.acsc,
-    "sinh": sp.sinh, "cosh": sp.cosh, "tanh": sp.tanh, "exp": sp.exp, "pi": sp.pi, "e": sp.E, "E": sp.E,
-}
 
 _RE_FENCED_PY = re.compile(r"\x60{3}(?:python)?\s*\n(.*?)\x60{3}", re.DOTALL | re.IGNORECASE)
 _RE_OPEN_PY = re.compile(r"\x60{3}(?:python)?\s*\n(.*)", re.DOTALL | re.IGNORECASE)
 _RE_PY_START = re.compile(r"^\s*(?:import |from |def |verify_|[a-zA-Z_]\w*\s*=)")
 _RE_LINE_ID = re.compile(r"^\s*\[(\d+)\]")
-_RE_LINE_BADGE = re.compile(r"\[(\d+)\]")
 _RE_DEF_WORD = re.compile(r"\b(?:let|given|where|suppose|put|substitute|define|def|if|prove|find|solve)\b", re.IGNORECASE)
 _RE_HARD_OPS = re.compile(
     r"\\(?:int|iint|sum|prod|lim|frac|dfrac|sqrt|sin|cos|tan|cot|sec|csc|arcsin|arccos|arctan|log|ln|partial|nabla|matrix)\b"
     r"|d/d[a-z]|\b(?:def|for|while|class|return)\b",
     re.IGNORECASE,
 )
-_RE_RISKY_OCR_SYNTAX = re.compile(r"\\frac|\^|_|\\sqrt|\\int|\\sum|\\lim|^{-1}|'")
 _RE_LOGIC_RISK = re.compile(
     r"(?:<=|>=|<|>|\\le\b|\\ge\b|\\neq\b|\\pm\b|±|\\sqrt\b|\\int_|\\lim\b|\\sum_|=\s*0\b|\b0\s*=|"
     r"\b(?:solve|roots?|domain|range|inequality|prove|show\s+that|def|for|while|if|elif|else|return|class|true|false|and|or|not|xor)\b|"
@@ -139,16 +125,6 @@ _RE_JSON_LATEX_COLLISION = re.compile(
 )
 _RE_JSON_BAD_ESCAPE = re.compile(r'(?<!\\)\\(?!["\\/bfnrtu])')
 _RE_WS = re.compile(r"\s+")
-_RE_TRAILING_C = re.compile(r"\+\s*c\s*$", re.IGNORECASE)
-_RE_LATEX_FRAC = re.compile(r"\\frac\s*\{([^{}]+)\}\s*\{([^{}]+)\}")
-_RE_LATEX_FUNC = re.compile(r"\\(ln|log|sqrt|sin|cos|tan|cot|sec|csc|exp|arcsin|arccos|arctan|arccot)")
-_RE_INV_TRIG_PAREN = re.compile(r"\b(sin|cos|tan|cot|sec|csc)\s*\^\s*\(?-1\)?\s*\(", re.IGNORECASE)
-_RE_INV_TRIG_ARG = re.compile(r"\b(sin|cos|tan|cot|sec|csc)\s*\^\s*\(?-1\)?\s+([a-zA-Z0-9_.]+)", re.IGNORECASE)
-_RE_ABS_BARS = re.compile(r"\|([^|]+)\|")
-_RE_NUM_UNIT = re.compile(r"^\s*([+-]?\d+(?:\.\d+)?(?:/\d+(?:\.\d+)?)?)\s*([a-zA-Z°/%^0-9·\-\s]*)\s*$")
-_RE_LINE_START = re.compile(r"^\s*(?:=|=>|→|\\Rightarrow|\\rightarrow|\[\d+\])")
-_RE_LEAD_EQ = re.compile(r"^\s*(?:=|=>|→|\\Rightarrow|\\rightarrow)\s*")
-_RE_ALNUM = re.compile(r"[a-zA-Z0-9]")
 _RE_ALNUM_TOKENS = re.compile(r"[a-z0-9]+")
 _RE_MISTAKE_NOISE = re.compile(r"\\(?:left|right|cdot|times|frac|dfrac|tfrac|log|ln|,|;|quad)\b")
 _RE_NON_ALNUM = re.compile(r"[^a-z0-9]+")
@@ -169,12 +145,13 @@ _RE_MATH_SIGNAL = re.compile(
     r"|\^|\*\*|\bsqrt\s*\(|\bAbs\s*\(|<=|>=|!=|\+-|\+/-"
 )
 _RE_PROSE_ARC_FUNC = re.compile(r"\b(?:arc|a)(sin|cos|tan|cot|sec|csc)\b", re.IGNORECASE)
-_MATH_CHAR_MAP = str.maketrans({"π": "pi", "√": "sqrt", "×": "*", "÷": "/", "−": "-", "²": "^2", "³": "^3"})
 
-STAGE1_COMBINED_PROMPT = """You are reading a student's handwritten STEM/CS work where each horizontal band is labeled [1], [2], [3], ... in the left margin.
+STAGE1_COMBINED_PROMPT = """You are reading a student's handwritten or typed STEM/CS solution sheet from top to bottom.
 Perform BOTH tasks in ONE JSON response:
-1. "lines": Transcribe EVERY [N] band verbatim in exact order as plain text/LaTeX (or exact code). If a badge is a header/date/smudge, output "(header)"—never skip or renumber badges. Inspect fractions, exponents (including powers on fractions like (\\frac{1}{3})^2), inverses ^{-1}, primes, subscripts, radicals, signs, and units closely. Use notation established in [1] to disambiguate similar handwritten glyphs. NEVER silently fix student mistakes.
-2. "verify_code": Write ONE compact Python 3 SymPy verification snippet covering EVERY step line [2]..[N] (skip headers, problem statement, prose-only lines).
+1. "lines": Segment EVERY distinct horizontal step/line in top-to-bottom order as sequential integers id = 1, 2, 3, ...
+   - "text": Transcribe the line verbatim as plain text/LaTeX (or exact code). Skip blank margins; if a top line is a page header/date, label it "(header)" rather than merging it into line 1's math. Inspect fractions, stacked numerators/denominators, exponents (including powers on fractions like (\\frac{1}{3})^2), inverses ^{-1}, primes, subscripts, radicals, signs, and units closely. Use notation established in line 1 to disambiguate similar handwritten glyphs. NEVER silently fix student mistakes.
+   - "box_2d": Return the tight 2D bounding box [ymin, xmin, ymax, xmax] normalized as integers from 0 to 1000 relative to the full image (top-left is [0, 0], bottom-right is [1000, 1000]) enclosing ONLY that specific horizontal line (including full stacked fractions on that line) so a red underline lands cleanly right beneath it.
+2. "verify_code": Write ONE compact Python 3 SymPy verification snippet covering EVERY step line 2..N (skip headers, problem statement, prose-only lines).
 Already pre-imported (do NOT redefine): sp, math, single-letter Latin/Greek symbols (alpha, beta, gamma, delta, theta, phi, psi, omega, lam, mu, rho, sigma), trig/inverse-trig/hyperbolic/log/sqrt/exp/Rational/Abs/diff/integrate/limit/oo/factorial/binomial, and 5 helpers:
 - Indefinite integral (NEVER integrate yourself): verify_integral(integrand, {2: ('integral', e2), 3: ('result', e3), ...}, var=x)
 - Derivative (skip y=... restatements): verify_derivative(original_expr, {3: e3, ...}, var=x)
@@ -185,7 +162,7 @@ Already pre-imported (do NOT redefine): sp, math, single-letter Latin/Greek symb
 STRICT CODE RULES: plain integer dict keys (2, 3, ...), literal student expressions (never fix mistakes), Rational(p, q) for fractions, ** for powers, zero comments.
 
 Output ONLY valid JSON:
-{"lines":[{"id":1,"text":"..."}],"verify_code":"..."}"""
+{"lines":[{"id":1,"text":"...","box_2d":[100,120,165,640]}],"verify_code":"..."}"""
 
 VERIFY_PROMPT = (
     "Write ONE compact Python 3 verification snippet covering EVERY step line [2]..[N] "
@@ -230,7 +207,7 @@ Verify both answers carefully in practice_scratchpad first. Wrap math in single 
 Output ONLY valid JSON:
 {"practice_scratchpad":str,"practice_problems":[{"id":1,"question":str,"answer_format_hint":str,"hint":str,"expected_answer":str,"accepted_answers":[str]},{"id":2,"question":str,"answer_format_hint":str,"hint":str,"expected_answer":str,"accepted_answers":[str]}]}"""
 
-VISUAL_RECHECK_PROMPT = """Second-pass visual & logical audit (first pass found NO errors). Compare the tagged image directly against transcription [1]..[N].
+VISUAL_RECHECK_PROMPT = """Second-pass visual & logical audit (first pass found NO errors). Compare the image directly against transcription [1]..[N].
 Check: (1) Did transcription silently auto-correct a student's actual mistake (wrong sign, coefficient, missing exponent/inverse ^{-1}, denominator, or final answer)? (2) Any non-symbolic flaw (lost roots, division by zero, wrong units/limits, code bug)?
 Ignore harmless handwriting ambiguity or equivalent notation. Never flag headers or given line [1].
 Output ONLY valid JSON:
@@ -461,10 +438,94 @@ def verify_values(steps):
 '''
 
 _SYMPY_WORKER_LOOP = r'''
-import io, json, signal, sys
+import gc, io, json, re, signal, sys
+from sympy.core.cache import clear_cache
+from sympy.parsing.sympy_parser import (
+    convert_xor,
+    implicit_multiplication_application,
+    parse_expr,
+    standard_transformations,
+)
 
 _REAL_OUT, _REAL_ERR = sys.stdout, sys.stderr
 _BASE_NS = dict(globals())
+
+_W_TRANSFORMS = standard_transformations + (implicit_multiplication_application, convert_xor)
+_W_LOCALS = {
+    "ln": sp.log, "log": sp.log, "sqrt": sp.sqrt, "Abs": sp.Abs, "abs": sp.Abs,
+    "sin": sp.sin, "cos": sp.cos, "tan": sp.tan, "cot": sp.cot, "sec": sp.sec, "csc": sp.csc,
+    "asin": sp.asin, "acos": sp.acos, "atan": sp.atan, "acot": sp.acot, "asec": sp.asec, "acsc": sp.acsc,
+    "arcsin": sp.asin, "arccos": sp.acos, "arctan": sp.atan, "arccot": sp.acot, "arcsec": sp.asec, "arccsc": sp.acsc,
+    "sinh": sp.sinh, "cosh": sp.cosh, "tanh": sp.tanh, "exp": sp.exp, "pi": sp.pi, "e": sp.E, "E": sp.E,
+}
+_W_CHAR_MAP = str.maketrans({"π": "pi", "√": "sqrt", "×": "*", "÷": "/", "−": "-", "²": "^2", "³": "^3"})
+_W_RE_WS = re.compile(r"\s+")
+_W_RE_TRAILING_C = re.compile(r"\+\s*c\s*$", re.IGNORECASE)
+_W_RE_LATEX_FRAC = re.compile(r"\\frac\s*\{([^{}]+)\}\s*\{([^{}]+)\}")
+_W_RE_LATEX_FUNC = re.compile(r"\\(ln|log|sqrt|sin|cos|tan|cot|sec|csc|exp|arcsin|arccos|arctan|arccot)")
+_W_RE_INV_TRIG_PAREN = re.compile(r"\b(sin|cos|tan|cot|sec|csc)\s*\^\s*\(?-1\)?\s*\(", re.IGNORECASE)
+_W_RE_INV_TRIG_ARG = re.compile(r"\b(sin|cos|tan|cot|sec|csc)\s*\^\s*\(?-1\)?\s+([a-zA-Z0-9_.]+)", re.IGNORECASE)
+_W_RE_ABS_BARS = re.compile(r"\|([^|]+)\|")
+_W_RE_NUM_UNIT = re.compile(r"^\s*([+-]?\d+(?:\.\d+)?(?:/\d+(?:\.\d+)?)?)\s*([a-zA-Z°/%^0-9·\-\s]*)\s*$")
+
+def _w_clean_math(expr_str):
+    s = _W_RE_TRAILING_C.sub("", expr_str.strip()).translate(_W_CHAR_MAP)
+    s = s.replace("$", "").replace("\\left", "").replace("\\right", "").replace("\\cdot", "*")
+    s = _W_RE_LATEX_FRAC.sub(r"((\1)/(\2))", s)
+    s = _W_RE_LATEX_FUNC.sub(r"\1", s)
+    s = _W_RE_INV_TRIG_PAREN.sub(lambda m: f"a{m.group(1)}(", s)
+    s = _W_RE_INV_TRIG_ARG.sub(lambda m: f"a{m.group(1)}({m.group(2)})", s)
+    return _W_RE_ABS_BARS.sub(r"Abs(\1)", s).strip()
+
+def _w_numeric_unit_match(user_ans, expected_ans):
+    mu, me = _W_RE_NUM_UNIT.match(user_ans), _W_RE_NUM_UNIT.match(expected_ans)
+    if not (mu and me) or _W_RE_WS.sub("", mu.group(2).lower()) != _W_RE_WS.sub("", me.group(2).lower()):
+        return False
+    try:
+        u_val, e_val = float(sp.sympify(mu.group(1)).evalf()), float(sp.sympify(me.group(1)).evalf())
+        return abs(u_val - e_val) <= max(1e-3, 1e-3 * abs(e_val))
+    except Exception:
+        return False
+
+def _w_grade_equiv(user_ans, expected_ans):
+    if _w_numeric_unit_match(user_ans, expected_ans):
+        return True
+    try:
+        u, e = _w_clean_math(user_ans), _w_clean_math(expected_ans)
+        if not u or not e:
+            return False
+        u_expr = parse_expr(u, local_dict=_W_LOCALS, transformations=_W_TRANSFORMS)
+        e_expr = parse_expr(e, local_dict=_W_LOCALS, transformations=_W_TRANSFORMS)
+        if sp.simplify(u_expr - e_expr) == 0:
+            return True
+        if u_expr.is_number and e_expr.is_number:
+            u_num, e_num = complex(u_expr.evalf()), complex(e_expr.evalf())
+            if abs(u_num.imag) < 1e-4 and abs(e_num.imag) < 1e-4:
+                return abs(u_num.real - e_num.real) <= max(0.015, 0.015 * abs(e_num.real))
+        syms = sorted(u_expr.free_symbols | e_expr.free_symbols, key=lambda s: s.name)
+        if 1 <= len(syms) <= 4:
+            checked = 0
+            for pool in (
+                (0.37, 0.61, 0.79, 0.23),
+                (2.41, 3.19, 4.07, 5.23),
+                (1.73, 2.89, 3.71, 4.63),
+                (-0.41, 0.59, -0.73, 0.29),
+            ):
+                subs_map = {sym: pool[i] for i, sym in enumerate(syms)}
+                try:
+                    uv, ev = complex(u_expr.subs(subs_map).evalf()), complex(e_expr.subs(subs_map).evalf())
+                    if abs(uv.imag) > 1e-4 or abs(ev.imag) > 1e-4:
+                        continue
+                    if abs(uv.real - ev.real) > max(1e-3, 1e-3 * abs(ev.real)):
+                        return False
+                    checked += 1
+                    if checked == 2:
+                        return True
+                except Exception:
+                    continue
+        return False
+    except Exception:
+        return None
 
 def _on_alarm(signum, frame):
     raise TimeoutError("verification timed out")
@@ -475,9 +536,29 @@ for _raw in sys.stdin:
     _raw = _raw.strip()
     if not _raw:
         continue
+    try:
+        _req = json.loads(_raw)
+    except Exception:
+        continue
+
+    if _req.get("mode") == "grade":
+        _match = None
+        try:
+            signal.alarm(4)
+            _match = _w_grade_equiv(_req.get("user_ans", ""), _req.get("expected_ans", ""))
+        except Exception:
+            _match = None
+        finally:
+            signal.alarm(0)
+            clear_cache()
+            gc.collect()
+        _REAL_OUT.write(json.dumps({"ok": True, "match": _match}) + "\n")
+        _REAL_OUT.flush()
+        continue
+
     _buf_out, _buf_err, _ok = io.StringIO(), io.StringIO(), False
     try:
-        _code = json.loads(_raw)["code"]
+        _code = _req["code"]
         _ns = dict(_BASE_NS)
         sys.stdout, sys.stderr = _buf_out, _buf_err
         signal.alarm(5)
@@ -488,6 +569,8 @@ for _raw in sys.stdin:
     finally:
         signal.alarm(0)
         sys.stdout, sys.stderr = _REAL_OUT, _REAL_ERR
+        clear_cache()
+        gc.collect()
     _REAL_OUT.write(json.dumps({
         "ok": _ok,
         "stdout": _buf_out.getvalue()[:1500],
@@ -504,14 +587,18 @@ BANNED_VERIFY_NAMES = {
 
 
 class _SympyWorker:
-    """Warm, sandboxed SymPy subprocess that returns (stdout, stderr) for self-healing retries."""
+    """Single lazily-spawned, sandboxed SymPy subprocess shared by verifier and answer grader.
+    Keeps SymPy completely out of the main FastAPI process (~110 MB RAM saved on Render 512 MB).
+    """
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self._proc: Optional[subprocess.Popen] = None
+        self._calls = 0
         self._script = VERIFY_HARNESS + "\n" + _SYMPY_WORKER_LOOP
 
     def _spawn(self) -> subprocess.Popen:
+        self._calls = 0
         return subprocess.Popen(
             [sys.executable, "-u", "-c", self._script],
             stdin=subprocess.PIPE,
@@ -521,77 +608,81 @@ class _SympyWorker:
             cwd="/tmp",
         )
 
-    def warm_up(self) -> None:
-        with self._lock:
-            if self._proc is None or self._proc.poll() is not None:
-                self._proc = self._spawn()
+    def _kill_locked(self) -> None:
+        if self._proc is not None:
+            try:
+                self._proc.terminate()
+                self._proc.wait(timeout=1.5)
+            except Exception:
+                try:
+                    self._proc.kill()
+                except Exception:
+                    pass
+            self._proc = None
+            self._calls = 0
 
     def close(self) -> None:
         with self._lock:
-            if self._proc is not None:
-                try:
-                    self._proc.terminate()
-                    self._proc.wait(timeout=2)
-                except Exception:
-                    try:
-                        self._proc.kill()
-                    except Exception:
-                        pass
-                self._proc = None
+            self._kill_locked()
+
+    def _exchange_locked(self, payload: dict, timeout: float) -> Optional[dict]:
+        if self._proc is None or self._proc.poll() is not None:
+            self._proc = self._spawn()
+        proc = self._proc
+        try:
+            assert proc.stdin is not None and proc.stdout is not None
+            proc.stdin.write(json.dumps(payload) + "\n")
+            proc.stdin.flush()
+            ready, _, _ = select.select([proc.stdout], [], [], timeout)
+            if not ready:
+                print("--> SymPy timed out; recycling worker.")
+                self._kill_locked()
+                return {"_timeout": True}
+            line = proc.stdout.readline()
+            if not line:
+                self._kill_locked()
+                return None
+            self._calls += 1
+            resp = json.loads(line)
+            if self._calls >= SYMPY_WORKER_MAX_CALLS:
+                self._kill_locked()
+            return resp
+        except Exception as e:
+            print("--> SymPy worker reset:", e)
+            self._kill_locked()
+            return None
 
     def run(self, code: str, timeout: float = 8.0) -> Tuple[str, str]:
         with self._lock:
-            if self._proc is None or self._proc.poll() is not None:
-                self._proc = self._spawn()
-            proc = self._proc
-            try:
-                assert proc.stdin is not None and proc.stdout is not None
-                proc.stdin.write(json.dumps({"code": code}) + "\n")
-                proc.stdin.flush()
-                ready, _, _ = select.select([proc.stdout], [], [], timeout)
-                if not ready:
-                    print("--> SymPy timed out; recycling worker.")
-                    proc.kill()
-                    self._proc = None
-                    return "", "TimeoutError: verification timed out"
-                line = proc.stdout.readline()
-                if not line:
-                    self._proc = None
-                    return "", "Worker closed unexpectedly"
-                resp = json.loads(line)
-                out = resp.get("stdout", "").strip()[:1500]
-                err = resp.get("stderr", "").strip()[:400]
-                if resp.get("ok") and out:
-                    return out, ""
-                if err:
-                    print("--> SymPy runtime note:", err.splitlines()[-1])
-                return out, err
-            except Exception as e:
-                print("--> SymPy worker reset:", e)
-                try:
-                    proc.kill()
-                except Exception:
-                    pass
-                self._proc = None
-                return "", str(e)
+            resp = self._exchange_locked({"mode": "verify", "code": code}, timeout)
+            if resp is None:
+                return "", "Worker closed unexpectedly"
+            if resp.get("_timeout"):
+                return "", "TimeoutError: verification timed out"
+            out = resp.get("stdout", "").strip()[:1500]
+            err = resp.get("stderr", "").strip()[:400]
+            if resp.get("ok") and out:
+                return out, ""
+            if err:
+                print("--> SymPy runtime note:", err.splitlines()[-1])
+            return out, err
+
+    def grade_equiv(self, user_ans: str, expected_ans: str, timeout: float = 5.0) -> Optional[bool]:
+        with self._lock:
+            resp = self._exchange_locked(
+                {"mode": "grade", "user_ans": user_ans, "expected_ans": expected_ans},
+                timeout,
+            )
+            if not resp or resp.get("_timeout"):
+                return None
+            return resp.get("match")
 
 
 _sympy_worker = _SympyWorker()
 _http_client: Optional[httpx.AsyncClient] = None
-_ocr_engine: Optional[RapidOCR] = None
-_ocr_lock = threading.Lock()
 _TABLE_COLS: Dict[str, Set[str]] = {}
 _MODEL_COOLDOWN_UNTIL: Dict[str, float] = {}
 _ANALYSIS_CACHE: "OrderedDict[Tuple[str, str], Tuple[list, str, str]]" = OrderedDict()
-
-
-def _get_ocr_engine() -> RapidOCR:
-    global _ocr_engine
-    if _ocr_engine is None:
-        with _ocr_lock:
-            if _ocr_engine is None:
-                _ocr_engine = RapidOCR()
-    return _ocr_engine
 
 
 def _cache_get(key: Tuple[str, str]):
@@ -616,16 +707,23 @@ def _refresh_table_cols() -> None:
             }
 
 
+def _prune_old_uploads() -> None:
+    try:
+        files = sorted(UPLOAD_DIR.glob("*.jpg"), key=lambda p: p.stat().st_mtime, reverse=True)
+        for old in files[MAX_STORED_UPLOADS:]:
+            old.unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     global _http_client
     init_db()
     _refresh_table_cols()
     timeout = httpx.Timeout(connect=10.0, read=90.0, write=30.0, pool=10.0)
-    limits = httpx.Limits(max_keepalive_connections=12, max_connections=24)
+    limits = httpx.Limits(max_keepalive_connections=8, max_connections=16)
     _http_client = httpx.AsyncClient(timeout=timeout, limits=limits)
-    asyncio.create_task(asyncio.to_thread(_sympy_worker.warm_up))
-    asyncio.create_task(asyncio.to_thread(_get_ocr_engine))
     try:
         yield
     finally:
@@ -722,7 +820,6 @@ def run_safe_python_verifier(raw_reply: str) -> Tuple[str, str]:
 
 def _safe_thinking_level(model_name: str, level: str) -> str:
     lvl = (level or "LOW").upper()
-    # Gemini 4 models only accept LOW, MEDIUM, HIGH, XHIGH (MINIMAL returns HTTP 400)
     if "gemini-4" in model_name and lvl == "MINIMAL":
         return "LOW"
     return lvl
@@ -749,7 +846,6 @@ async def _llm_chat(
         parts.append({"inlineData": {"mimeType": "image/jpeg", "data": b64_img}})
     parts.append({"text": user_content})
 
-    # Deduplicate cascade while keeping order, putting non-cooling models first
     ordered: List[str] = []
     for m in GEMINI_MODEL_CASCADE:
         if m not in ordered:
@@ -827,7 +923,6 @@ async def _llm_chat(
                 await asyncio.sleep(1.2 * (attempt + 1))
                 continue
 
-            # 404 or other model-specific error -> move immediately to next model in cascade
             print(f"--> {stage_label} ({model_name}) HTTP {resp.status_code}; trying next model...")
             break
 
@@ -836,33 +931,50 @@ async def _llm_chat(
     return ""
 
 
+def _sanitize_box_2d(raw_box) -> Optional[Tuple[int, int, int, int]]:
+    if not isinstance(raw_box, (list, tuple)) or len(raw_box) < 4:
+        return None
+    try:
+        vals = [max(0, min(1000, round(float(v)))) for v in raw_box[:4]]
+    except (TypeError, ValueError):
+        return None
+    ymin, xmin, ymax, xmax = vals
+    if ymax <= ymin or xmax <= xmin:
+        return None
+    if (ymax - ymin) < 6 or (xmax - xmin) < 6:
+        return None
+    return ymin, xmin, ymax, xmax
+
+
 def _crop_single_line_images(orig_img: Image.Image, lines: list, line_id: int) -> List[str]:
-    idx = next((i for i, ln in enumerate(lines) if ln["id"] == line_id), None)
+    valid_lines = [ln for ln in lines if ln.get("ymin") is not None]
+    idx = next((i for i, ln in enumerate(valid_lines) if ln["id"] == line_id), None)
     if idx is None:
         return []
-    target = lines[idx]
+    target = valid_lines[idx]
     w, h = orig_img.size
     y1, y2 = round(target["ymin"] * h / 1000), round(target["ymax"] * h / 1000)
     x1, x2 = round(target["xmin"] * w / 1000), round(target["xmax"] * w / 1000)
 
-    pad_y = max(14, round((y2 - y1) * 0.28))
+    # Slightly wider vertical padding absorbs minor Vision box_2d drift
+    pad_y = max(24, round((y2 - y1) * 0.42))
     top_limit = 0
     if idx > 0:
-        prev_y2 = round(lines[idx - 1]["ymax"] * h / 1000)
-        top_limit = (prev_y2 + y1) // 2 if prev_y2 < y1 else max(0, y1 - 4)
+        prev_y2 = round(valid_lines[idx - 1]["ymax"] * h / 1000)
+        top_limit = max(0, (prev_y2 + y1) // 2 - 8) if prev_y2 < y1 else max(0, y1 - 10)
     bot_limit = h
-    if idx + 1 < len(lines):
-        next_y1 = round(lines[idx + 1]["ymin"] * h / 1000)
-        bot_limit = (y2 + next_y1) // 2 if next_y1 > y2 else min(h, y2 + 4)
+    if idx + 1 < len(valid_lines):
+        next_y1 = round(valid_lines[idx + 1]["ymin"] * h / 1000)
+        bot_limit = min(h, (y2 + next_y1) // 2 + 8) if next_y1 > y2 else min(h, y2 + 10)
 
-    pad_x = max(28, round(w * 0.035))
+    pad_x = max(34, round(w * 0.045))
     crop = orig_img.crop((max(0, x1 - pad_x), max(top_limit, y1 - pad_y), min(w, x2 + pad_x), min(bot_limit, y2 + pad_y)))
     crop = ImageOps.autocontrast(crop, cutoff=1)
     crop = ImageEnhance.Sharpness(crop).enhance(1.4)
 
     cw, ch = crop.size
     if ch < 160:
-        scale = min(2.5, 165 / max(1, ch))
+        scale = min(2.4, 165 / max(1, ch))
         crop = crop.resize((round(cw * scale), round(ch * scale)), _RESAMPLE_LANCZOS)
         cw, ch = crop.size
 
@@ -875,10 +987,15 @@ def _crop_single_line_images(orig_img: Image.Image, lines: list, line_id: int) -
     out = []
     for part in parts:
         if part.width > MAX_ZOOM_CROP_WIDTH:
-            part = part.resize((MAX_ZOOM_CROP_WIDTH, max(1, round(part.height * (MAX_ZOOM_CROP_WIDTH / part.width)))), _RESAMPLE_LANCZOS)
+            part = part.resize(
+                (MAX_ZOOM_CROP_WIDTH, max(1, round(part.height * (MAX_ZOOM_CROP_WIDTH / part.width)))),
+                _RESAMPLE_LANCZOS,
+            )
         buf = io.BytesIO()
-        part.save(buf, format="JPEG", quality=90)
+        part.save(buf, format="JPEG", quality=88)
         out.append(base64.b64encode(buf.getvalue()).decode("utf-8"))
+        part.close()
+    crop.close()
     return out
 
 
@@ -923,21 +1040,6 @@ def _estimate_complexity(transcription: str) -> str:
     if line_count >= 7 or hard_ops >= 6 or len(transcription) >= 450:
         return "complex"
     return "medium"
-
-
-def _can_skip_zoom(lines: Optional[list], transcription: str, bad_id: int) -> bool:
-    if not lines:
-        return False
-    ln = next((item for item in lines if item["id"] == bad_id), None)
-    if not ln:
-        return False
-    v_text = str(ln.get("text") or "").strip()
-    s1_text = _get_transcription_line(transcription, bad_id)
-    if not v_text or not s1_text or _RE_RISKY_OCR_SYNTAX.search(s1_text) or _RE_RISKY_OCR_SYNTAX.search(v_text):
-        return False
-    norm_v = _normalize_math_diff(v_text.replace("×", "*").replace("−", "-"))
-    norm_s1 = _normalize_math_diff(s1_text.replace("\\times", "*").replace("\\cdot", "*"))
-    return bool(norm_v) and norm_v == norm_s1
 
 
 def _needs_logic_recheck(transcription: str, verification_out: str) -> bool:
@@ -1059,26 +1161,34 @@ def parse_llm_json(raw_text: str) -> dict:
     raise HTTPException(status_code=500, detail=f"Model did not return valid JSON. Raw reply: {raw_text.strip()[:250]}")
 
 
-def _parse_stage1_combined(raw_text: str) -> Tuple[str, str]:
+def _parse_stage1_combined(raw_text: str) -> Tuple[str, str, list]:
     obj = _try_parse_json_with_key(raw_text, "lines")
     if obj is None:
-        return raw_text.strip(), ""
+        return raw_text.strip(), "", []
     raw_lines = obj.get("lines")
-    numbered: List[Tuple[int, str]] = []
+    parsed_entries: List[dict] = []
     if isinstance(raw_lines, list):
         for idx, item in enumerate(raw_lines, 1):
             if isinstance(item, dict):
-                numbered.append((int(item.get("id") or idx), str(item.get("text") or "").strip()))
+                ln_id = int(item.get("id") or idx)
+                txt = str(item.get("text") or "").strip()
+                box = _sanitize_box_2d(item.get("box_2d") or item.get("bbox"))
+                entry = {"id": ln_id, "text": txt, "ymin": None, "xmin": None, "ymax": None, "xmax": None}
+                if box is not None:
+                    entry["ymin"], entry["xmin"], entry["ymax"], entry["xmax"] = box
+                parsed_entries.append(entry)
             else:
-                numbered.append((idx, re.sub(r"^\s*\[\d+\]\s*", "", str(item).strip())))
+                txt = re.sub(r"^\s*\[\d+\]\s*", "", str(item).strip())
+                parsed_entries.append({"id": idx, "text": txt, "ymin": None, "xmin": None, "ymax": None, "xmax": None})
     elif isinstance(raw_lines, dict):
         for k, v in raw_lines.items():
             digits = "".join(ch for ch in str(k) if ch.isdigit())
             if digits:
-                numbered.append((int(digits), str(v).strip()))
-    numbered.sort(key=lambda pair: pair[0])
-    transcription = "\n".join(f"[{ln_id}] {txt}" for ln_id, txt in numbered)
-    return transcription, str(obj.get("verify_code") or "").strip()
+                parsed_entries.append({"id": int(digits), "text": str(v).strip(), "ymin": None, "xmin": None, "ymax": None, "xmax": None})
+
+    parsed_entries.sort(key=lambda e: e["id"])
+    transcription = "\n".join(f"[{e['id']}] {e['text']}" for e in parsed_entries)
+    return transcription, str(obj.get("verify_code") or "").strip(), parsed_entries
 
 
 async def _run_stage15(
@@ -1112,7 +1222,6 @@ async def _run_stage15(
     if out or not err or initial_code:
         return out
 
-    # One self-healing retry on syntax/runtime error
     repair_raw = await _llm_chat(
         client,
         VERIFY_PROMPT,
@@ -1176,9 +1285,24 @@ async def _zoom_verify_single_line(
     return updated, True
 
 
+def _render_recheck_b64(orig_img: Optional[Image.Image], lines: list, fallback_b64: str) -> str:
+    valid = [ln for ln in lines if ln.get("ymin") is not None]
+    if orig_img is None or not valid:
+        return fallback_b64
+    tagged = draw_numbered_boxes(orig_img, valid)
+    try:
+        if max(tagged.size) > MAX_FULL_IMAGE_DIM:
+            tagged.thumbnail((MAX_FULL_IMAGE_DIM, MAX_FULL_IMAGE_DIM), _RESAMPLE_LANCZOS)
+        buf = io.BytesIO()
+        tagged.save(buf, format="JPEG", quality=85)
+        return base64.b64encode(buf.getvalue()).decode("utf-8")
+    finally:
+        tagged.close()
+
+
 async def _run_visual_recheck(
     client: httpx.AsyncClient,
-    raw_b64_image: str,
+    recheck_b64_image: str,
     transcription: str,
     verification_out: str,
 ) -> Optional[dict]:
@@ -1187,7 +1311,7 @@ async def _run_visual_recheck(
         client,
         VISUAL_RECHECK_PROMPT,
         f"First pass found NO errors. Audit image vs transcription:\n\n{transcription}{ver_note}\n\nOutput ONLY JSON.",
-        images=[raw_b64_image],
+        images=[recheck_b64_image],
         max_tokens=2048,
         json_mode=True,
         thinking_level="LOW",
@@ -1361,26 +1485,17 @@ def _make_clean_json(subject: str = "General", topic: str = "General") -> str:
 
 
 async def call_cloud_llm(
-    message: str,
     raw_b64_image: str,
     orig_img: Optional[Image.Image] = None,
-    lines: Optional[list] = None,
     language: str = "en-GB",
-) -> Tuple[str, str]:
+) -> Tuple[str, str, list]:
     client = _get_http_client()
 
-    # STAGE 1 + 1.5 COMBINED: Single vision call produces verbatim transcription + SymPy script
-    nums = [int(n) for n in _RE_LINE_BADGE.findall(message)]
-    expected_lines = max(nums) if nums else 0
-    s1_user_msg = (
-        f"Transcribe ALL {expected_lines} labeled rows [1] through [{expected_lines}] verbatim and write the SymPy verify_code."
-        if expected_lines
-        else "Transcribe every labeled row [1], [2], ... in the left margin verbatim and write the SymPy verify_code."
-    )
+    # STAGE 1 + 1.5 COMBINED: Single Vision pass transcribes lines, returns tight box_2d, and writes SymPy script
     raw_s1 = await _llm_chat(
         client,
         STAGE1_COMBINED_PROMPT,
-        s1_user_msg,
+        "Segment every line top-to-bottom with tight [ymin, xmin, ymax, xmax] box_2d (0-1000), transcribe verbatim, and write the SymPy verify_code.",
         images=[raw_b64_image],
         max_tokens=4096,
         json_mode=True,
@@ -1388,9 +1503,9 @@ async def call_cloud_llm(
         stage_label="Gemini Stage 1+1.5",
         raise_on_error=True,
     )
-    transcription, initial_verify_code = _parse_stage1_combined(raw_s1)
+    transcription, initial_verify_code, lines = _parse_stage1_combined(raw_s1)
     complexity = _estimate_complexity(transcription)
-    print(f"--> Stage 1 transcription (complexity={complexity}):\n", transcription)
+    print(f"--> Stage 1 detected {len(lines)} lines (complexity={complexity}):\n", transcription)
 
     # Execute SymPy verification immediately (with 1 self-healing retry if script errors)
     verification_out = await _run_stage15(client, transcription, initial_code=initial_verify_code)
@@ -1399,7 +1514,7 @@ async def call_cloud_llm(
     else:
         print("--> Stage 1.5: Skipped (conceptual or non-executable)")
 
-    # STAGE 1.75: Zoom-Verify on the FIRST MISMATCH to eliminate OCR false alarms
+    # STAGE 1.75: Always Zoom-Verify the FIRST SymPy MISMATCH to eliminate handwriting misreads
     checked_zoom: Set[int] = set()
     confirmed_bad_id: Optional[int] = None
     while orig_img is not None and lines and verification_out and len(checked_zoom) < 2:
@@ -1407,11 +1522,6 @@ async def call_cloud_llm(
         if bad_id is None or bad_id in checked_zoom:
             break
         checked_zoom.add(bad_id)
-
-        if _can_skip_zoom(lines, transcription, bad_id):
-            print(f"--> Dual-OCR exact agreement on Line [{bad_id}]; early-exiting.")
-            confirmed_bad_id = bad_id
-            break
 
         updated, changed = await _zoom_verify_single_line(client, orig_img, lines, transcription, bad_id)
         if not changed:
@@ -1422,7 +1532,7 @@ async def call_cloud_llm(
         new_ver = await _run_stage15(client, updated)
         if new_ver and _line_is_match(new_ver, bad_id):
             transcription, verification_out = updated, new_ver
-            print(f"--> Zoom fixed OCR on Line [{bad_id}] -> MATCH!")
+            print(f"--> Zoom fixed misread on Line [{bad_id}] -> MATCH!")
         else:
             if new_ver:
                 transcription, verification_out = updated, new_ver
@@ -1440,7 +1550,7 @@ async def call_cloud_llm(
         content = await _run_stage2(
             client, transcription, verification_out, confirmed_error_id=confirmed_bad_id, language=language
         )
-        return content, (_filter_verification_for_error(verification_out, confirmed_bad_id) or verification_out)
+        return content, (_filter_verification_for_error(verification_out, confirmed_bad_id) or verification_out), lines
 
     # RECHECK R1: Cover any missing/skipped step lines before declaring clean
     if verification_out and not _all_step_lines_matched(transcription, verification_out):
@@ -1455,30 +1565,30 @@ async def call_cloud_llm(
                 verification_out = r1_ver
                 r1_bad = _find_first_mismatch_line(verification_out)
                 if r1_bad is not None:
-                    if not _can_skip_zoom(lines, transcription, r1_bad):
-                        updated, changed = await _zoom_verify_single_line(client, orig_img, lines, transcription, r1_bad)
-                        if changed:
-                            r1_re = await _run_stage15(client, updated)
-                            if r1_re:
-                                transcription, verification_out = updated, r1_re
+                    updated, changed = await _zoom_verify_single_line(client, orig_img, lines, transcription, r1_bad)
+                    if changed:
+                        r1_re = await _run_stage15(client, updated)
+                        if r1_re:
+                            transcription, verification_out = updated, r1_re
                     final_bad = _find_first_mismatch_line(verification_out)
                     if final_bad is not None:
                         content = await _run_stage2(
                             client, transcription, verification_out, confirmed_error_id=final_bad, language=language
                         )
-                        return content, (_filter_verification_for_error(verification_out, final_bad) or verification_out)
+                        return content, (_filter_verification_for_error(verification_out, final_bad) or verification_out), lines
 
     # PARALLEL ZERO-ERROR RECHECK (R2a Visual + R2b Adversarial Logic concurrently)
-    async def _confirm_zero_error(default_subject: str = "General", default_topic: str = "General") -> Tuple[str, str]:
+    async def _confirm_zero_error(default_subject: str = "General", default_topic: str = "General") -> Tuple[str, str, list]:
         nonlocal transcription, verification_out
+        recheck_b64 = await asyncio.to_thread(_render_recheck_b64, orig_img, lines, raw_b64_image)
         run_r2b = _needs_logic_recheck(transcription, verification_out)
         if run_r2b:
             r2a, r2b = await asyncio.gather(
-                _run_visual_recheck(client, raw_b64_image, transcription, verification_out),
+                _run_visual_recheck(client, recheck_b64, transcription, verification_out),
                 _run_logic_recheck(client, transcription, verification_out),
             )
         else:
-            r2a = await _run_visual_recheck(client, raw_b64_image, transcription, verification_out)
+            r2a = await _run_visual_recheck(client, recheck_b64, transcription, verification_out)
             r2b = None
 
         subj = (r2a or {}).get("subject") or (r2b or {}).get("subject") or default_subject
@@ -1500,12 +1610,12 @@ async def call_cloud_llm(
                             content = await _run_stage2(
                                 client, transcription, verification_out, confirmed_error_id=new_bad, recheck_reason=reason, language=language
                             )
-                            return content, (_filter_verification_for_error(verification_out, new_bad) or verification_out)
+                            return content, (_filter_verification_for_error(verification_out, new_bad) or verification_out), lines
             if isinstance(logic_id, int) and logic_id >= 2:
                 content = await _run_stage2(
                     client, transcription, verification_out, confirmed_error_id=logic_id, recheck_reason=reason, language=language
                 )
-                return content, (_filter_verification_for_error(verification_out, logic_id) or verification_out)
+                return content, (_filter_verification_for_error(verification_out, logic_id) or verification_out), lines
 
         if r2b and not r2b.get("confirmed_clean", True):
             err_id = r2b.get("error_line_id")
@@ -1514,14 +1624,14 @@ async def call_cloud_llm(
                 content = await _run_stage2(
                     client, transcription, verification_out, confirmed_error_id=err_id, recheck_reason=reason, language=language
                 )
-                return content, (_filter_verification_for_error(verification_out, err_id) or verification_out)
+                return content, (_filter_verification_for_error(verification_out, err_id) or verification_out), lines
 
         audit_tag = (
             "Recheck Audit: CONFIRMED CLEAN (visual + symbolic + logical audit passed)"
             if run_r2b
             else "Recheck Audit: CONFIRMED CLEAN (visual + full symbolic verification passed)"
         )
-        return _make_clean_json(subj, top), (f"{verification_out}\n{audit_tag}".strip() if verification_out else audit_tag)
+        return _make_clean_json(subj, top), (f"{verification_out}\n{audit_tag}".strip() if verification_out else audit_tag), lines
 
     if _all_step_lines_matched(transcription, verification_out):
         return await _confirm_zero_error()
@@ -1529,7 +1639,7 @@ async def call_cloud_llm(
     content = await _run_stage2(client, transcription, verification_out, language=language)
     parsed = _try_parse_llm_json(content)
     if parsed and parsed.get("has_error"):
-        return content, verification_out
+        return content, verification_out, lines
 
     return await _confirm_zero_error(
         default_subject=(parsed or {}).get("subject") or "General",
@@ -1541,61 +1651,8 @@ def normalize_text(val: str) -> str:
     return _RE_WS.sub("", val.strip().lower())
 
 
-def _clean_math_input(expr_str: str) -> str:
-    s = _RE_TRAILING_C.sub("", expr_str.strip()).translate(_MATH_CHAR_MAP)
-    s = s.replace("$", "").replace("\\left", "").replace("\\right", "").replace("\\cdot", "*")
-    s = _RE_LATEX_FRAC.sub(r"((\1)/(\2))", s)
-    s = _RE_LATEX_FUNC.sub(r"\1", s)
-    s = _RE_INV_TRIG_PAREN.sub(lambda m: f"a{m.group(1)}(", s)
-    s = _RE_INV_TRIG_ARG.sub(lambda m: f"a{m.group(1)}({m.group(2)})", s)
-    return _RE_ABS_BARS.sub(r"Abs(\1)", s).strip()
-
-
-def _try_numeric_unit_match(user_ans: str, expected_ans: str) -> bool:
-    mu, me = _RE_NUM_UNIT.match(user_ans), _RE_NUM_UNIT.match(expected_ans)
-    if not (mu and me) or _RE_WS.sub("", mu.group(2).lower()) != _RE_WS.sub("", me.group(2).lower()):
-        return False
-    try:
-        u_val, e_val = float(sp.sympify(mu.group(1)).evalf()), float(sp.sympify(me.group(1)).evalf())
-        return abs(u_val - e_val) <= max(1e-3, 1e-3 * abs(e_val))
-    except Exception:
-        return False
-
-
 def try_sympy_check(user_ans: str, expected_ans: str) -> Optional[bool]:
-    if _try_numeric_unit_match(user_ans, expected_ans):
-        return True
-    try:
-        u, e = _clean_math_input(user_ans), _clean_math_input(expected_ans)
-        if not u or not e:
-            return False
-        u_expr = parse_expr(u, local_dict=SYMPY_LOCALS, transformations=CALC_TRANSFORMS)
-        e_expr = parse_expr(e, local_dict=SYMPY_LOCALS, transformations=CALC_TRANSFORMS)
-        if sp.simplify(u_expr - e_expr) == 0:
-            return True
-        if u_expr.is_number and e_expr.is_number:
-            u_num, e_num = complex(u_expr.evalf()), complex(e_expr.evalf())
-            if abs(u_num.imag) < 1e-4 and abs(e_num.imag) < 1e-4:
-                return abs(u_num.real - e_num.real) <= max(0.015, 0.015 * abs(e_num.real))
-        syms = sorted(u_expr.free_symbols | e_expr.free_symbols, key=lambda s: s.name)
-        if 1 <= len(syms) <= 4:
-            checked = 0
-            for pool in ((0.37, 0.61, 0.79, 0.23), (2.41, 3.19, 4.07, 5.23), (1.73, 2.89, 3.71, 4.63), (-0.41, 0.59, -0.73, 0.29)):
-                subs_map = {sym: pool[i] for i, sym in enumerate(syms)}
-                try:
-                    uv, ev = complex(u_expr.subs(subs_map).evalf()), complex(e_expr.subs(subs_map).evalf())
-                    if abs(uv.imag) > 1e-4 or abs(ev.imag) > 1e-4:
-                        continue
-                    if abs(uv.real - ev.real) > max(1e-3, 1e-3 * abs(ev.real)):
-                        return False
-                    checked += 1
-                    if checked == 2:
-                        return True
-                except Exception:
-                    continue
-        return False
-    except Exception:
-        return None
+    return _sympy_worker.grade_equiv(user_ans, expected_ans)
 
 
 def grade_single_answer(problem: dict, user_ans: str) -> Tuple[bool, str]:
@@ -1616,143 +1673,27 @@ def _grade_pair(row_dict: dict, problems: list, answer_1: str, answer_2: str):
     return q1_ok, q1_hint, q2_ok, q2_hint, q1_attempts, q2_attempts
 
 
-def _merge_stacked_fractions(boxes: list) -> list:
-    if len(boxes) < 2:
-        return [{"ymin": b["ymin"], "xmin": b["xmin"], "ymax": b["ymax"], "xmax": b["xmax"], "parts": [b], "stacked": False} for b in boxes]
-    heights = sorted(max(1, b["ymax"] - b["ymin"]) for b in boxes)
-    med_h = float(heights[len(heights) // 2])
-    max_gap, max_stack_h = max(10, round(med_h * 0.85)), max(45, round(med_h * 2.6))
-    items = [
-        {"ymin": b["ymin"], "xmin": b["xmin"], "ymax": b["ymax"], "xmax": b["xmax"], "parts": [b], "stacked": False}
-        for b in sorted(boxes, key=lambda x: (x["ymin"], x["xmin"]))
-    ]
-    changed = True
-    while changed:
-        changed, best_pair, best_score = False, None, None
-        for i, top in enumerate(items):
-            top_w = max(1, top["xmax"] - top["xmin"])
-            if top_w > 450 or "=" in _RE_LEAD_EQ.sub("", " ".join(p["text"] for p in sorted(top["parts"], key=lambda p: p["xmin"]))):
-                continue
-            for j in range(i + 1, len(items)):
-                bot = items[j]
-                gap = bot["ymin"] - top["ymax"]
-                if gap > max_gap:
-                    break
-                if gap < -4 or (top["stacked"] and bot["stacked"]):
-                    continue
-                bot_w = max(1, bot["xmax"] - bot["xmin"])
-                if bot_w > 450:
-                    continue
-                bot_text = " ".join(p["text"] for p in sorted(bot["parts"], key=lambda p: p["xmin"]))
-                if _RE_LINE_START.match(bot_text) or "=" in bot_text:
-                    continue
-                x_ratio = (min(top["xmax"], bot["xmax"]) - max(top["xmin"], bot["xmin"])) / min(top_w, bot_w)
-                centered = abs(((top["xmin"] + top["xmax"]) - (bot["xmin"] + bot["xmax"])) / 2) <= max(top_w, bot_w) * 0.35
-                combined_h = max(top["ymax"], bot["ymax"]) - min(top["ymin"], bot["ymin"])
-                if x_ratio >= 0.50 and centered and combined_h <= max_stack_h:
-                    score = (gap, -x_ratio)
-                    if best_score is None or score < best_score:
-                        best_score, best_pair = score, (i, j)
-        if best_pair is not None:
-            i, j = best_pair
-            a, b = items[i], items[j]
-            items[i] = {
-                "ymin": min(a["ymin"], b["ymin"]), "xmin": min(a["xmin"], b["xmin"]),
-                "ymax": max(a["ymax"], b["ymax"]), "xmax": max(a["xmax"], b["xmax"]),
-                "parts": a["parts"] + b["parts"], "stacked": True,
-            }
-            items.pop(j)
-            changed = True
-    return items
-
-
-def detect_lines_ocr(image_path: Path):
-    engine = _get_ocr_engine()
-    with Image.open(image_path) as im:
-        w, h = im.size
-    try:
-        res = engine(str(image_path))
-    except Exception as err:
-        print("--> RapidOCR warning:", err)
-        return []
-
-    raw_items = []
-    if res is not None:
-        if hasattr(res, "boxes") and hasattr(res, "txts") and res.boxes is not None and res.txts:
-            raw_items = list(zip(res.boxes, res.txts))
-        elif isinstance(res, tuple) and res and res[0]:
-            raw_items = [(item[0], item[1]) for item in res[0] if len(item) >= 2]
-
-    raw_boxes = []
-    for poly, text in raw_items:
-        xs, ys = [float(pt[0]) for pt in poly], [float(pt[1]) for pt in poly]
-        xmin, xmax = max(0, min(1000, round(min(xs) / max(1, w) * 1000))), max(0, min(1000, round(max(xs) / max(1, w) * 1000)))
-        ymin, ymax = max(0, min(1000, round(min(ys) / max(1, h) * 1000))), max(0, min(1000, round(max(ys) / max(1, h) * 1000)))
-        clean_text = str(text).strip()
-        if xmax > xmin and ymax > ymin and clean_text:
-            raw_boxes.append({"ymin": ymin, "xmin": xmin, "ymax": ymax, "xmax": xmax, "text": clean_text})
-
-    grouped_boxes = _merge_stacked_fractions(raw_boxes)
-    grouped_boxes.sort(key=lambda b: (b["ymax"] - b["ymin"]), reverse=True)
-
-    rows = []
-    for b in grouped_boxes:
-        b_h, b_mid = max(1, b["ymax"] - b["ymin"]), (b["ymin"] + b["ymax"]) / 2
-        best_row, best_overlap = None, 0.0
-        for r in rows:
-            overlap = min(r["ymax"], b["ymax"]) - max(r["ymin"], b["ymin"])
-            ratio = overlap / min(b_h, max(1, r["ymax"] - r["ymin"]))
-            if (ratio >= 0.35 or (r["ymin"] <= b_mid <= r["ymax"] and overlap > 0)) and ratio > best_overlap:
-                best_overlap, best_row = ratio, r
-        if best_row is not None:
-            best_row["parts"].extend(b["parts"])
-            best_row["ymin"], best_row["xmin"] = min(best_row["ymin"], b["ymin"]), min(best_row["xmin"], b["xmin"])
-            best_row["ymax"], best_row["xmax"] = max(best_row["ymax"], b["ymax"]), max(best_row["xmax"], b["xmax"])
-        else:
-            rows.append({"ymin": b["ymin"], "xmin": b["xmin"], "ymax": b["ymax"], "xmax": b["xmax"], "parts": list(b["parts"])})
-
-    rows.sort(key=lambda r: r["ymin"])
-    merged = []
-    for r in rows:
-        if merged:
-            prev = merged[-1]
-            overlap = min(prev["ymax"], r["ymax"]) - max(prev["ymin"], r["ymin"])
-            if overlap / max(1, min(prev["ymax"] - prev["ymin"], r["ymax"] - r["ymin"])) >= 0.40:
-                prev["parts"].extend(r["parts"])
-                prev["ymin"], prev["xmin"] = min(prev["ymin"], r["ymin"]), min(prev["xmin"], r["xmin"])
-                prev["ymax"], prev["xmax"] = max(prev["ymax"], r["ymax"]), max(prev["xmax"], r["xmax"])
-                continue
-        merged.append(r)
-
-    result, next_id = [], 1
-    for r in merged:
-        row_text = " ".join(p["text"] for p in sorted(r["parts"], key=lambda p: p["xmin"])).strip()
-        if not row_text or ((r["xmax"] - r["xmin"]) < 30 and (r["ymax"] - r["ymin"]) < 22 and not _RE_ALNUM.search(row_text)):
-            continue
-        result.append({"id": next_id, "ymin": r["ymin"], "xmin": r["xmin"], "ymax": r["ymax"], "xmax": r["xmax"], "text": row_text})
-        next_id += 1
-    return result
-
-
 def draw_numbered_boxes(img: Image.Image, lines: list) -> Image.Image:
     w, h = img.size
-    if lines:
+    valid = [ln for ln in lines if ln.get("ymin") is not None]
+    if valid:
         pad_x, pad_y = round(w * 0.02), round(h * 0.02)
-        cx1 = max(0, min(round(ln["xmin"] * w / 1000) for ln in lines) - pad_x)
-        cy1 = max(0, min(round(ln["ymin"] * h / 1000) for ln in lines) - pad_y)
-        cx2 = min(w, max(round(ln["xmax"] * w / 1000) for ln in lines) + pad_x)
-        cy2 = min(h, max(round(ln["ymax"] * h / 1000) for ln in lines) + pad_y)
+        cx1 = max(0, min(round(ln["xmin"] * w / 1000) for ln in valid) - pad_x)
+        cy1 = max(0, min(round(ln["ymin"] * h / 1000) for ln in valid) - pad_y)
+        cx2 = min(w, max(round(ln["xmax"] * w / 1000) for ln in valid) + pad_x)
+        cy2 = min(h, max(round(ln["ymax"] * h / 1000) for ln in valid) + pad_y)
         cropped = img.crop((cx1, cy1, cx2, cy2))
     else:
         cx1, cy1, cropped = 0, 0, img.copy()
 
-    cropped = ImageEnhance.Sharpness(ImageOps.autocontrast(cropped, cutoff=1)).enhance(1.4)
+    cropped = ImageEnhance.Sharpness(ImageOps.autocontrast(cropped, cutoff=1)).enhance(1.35)
     cw, ch = cropped.size
     margin, font_size = max(72, round(cw * 0.07)), max(22, round(ch * 0.026))
     border_w, line_w, pad = max(4, round(cw * 0.004)), max(1, round(ch * 0.0015)), max(3, round(font_size * 0.18))
 
     base = Image.new("RGBA", (cw + margin, ch), (255, 255, 255, 255))
     base.paste(cropped.convert("RGBA"), (margin, 0))
+    cropped.close()
     overlay = Image.new("RGBA", base.size, (0, 0, 0, 0))
     draw = ImageDraw.Draw(overlay)
     try:
@@ -1760,7 +1701,7 @@ def draw_numbered_boxes(img: Image.Image, lines: list) -> Image.Image:
     except TypeError:
         font = ImageFont.load_default()
 
-    for line in lines:
+    for line in valid:
         y1, y2 = max(0, round(line["ymin"] * h / 1000) - cy1 - 2), min(ch, round(line["ymax"] * h / 1000) - cy1 + 2)
         if line["id"] % 2 == 1:
             draw.rectangle([margin, y1, cw + margin, y2], fill=(0, 175, 255, 22))
@@ -1774,13 +1715,17 @@ def draw_numbered_boxes(img: Image.Image, lines: list) -> Image.Image:
         draw.rectangle([bx1 - pad, by1 - pad, bx2 + pad, by2 + pad], fill=(0, 190, 245, 255))
         draw.text((tx, ty), tag, fill=(0, 0, 0, 255), font=font)
 
-    return Image.alpha_composite(base, overlay).convert("RGB")
+    out = Image.alpha_composite(base, overlay).convert("RGB")
+    base.close()
+    overlay.close()
+    return out
 
 
 def resolve_error_bbox(result: dict, lines: list):
-    if not lines:
+    valid = [ln for ln in (lines or []) if ln.get("ymin") is not None]
+    if not valid:
         return None
-    by_id = {ln["id"]: ln for ln in lines}
+    by_id = {ln["id"]: ln for ln in valid}
     raw_ids = result.get("error_line_ids")
     if raw_ids is None and result.get("error_line_id") is not None:
         raw_ids = [result["error_line_id"]]
@@ -1799,11 +1744,14 @@ def resolve_error_bbox(result: dict, lines: list):
         raw_target = str(result["error_line_transcription"])
         target = normalize_text(raw_target)
         if target:
-            picked = [ln for ln in lines if normalize_text(ln["text"]) == target or (len(target) >= 4 and target in normalize_text(ln["text"]))]
+            picked = [
+                ln for ln in valid
+                if normalize_text(ln["text"]) == target or (len(target) >= 4 and target in normalize_text(ln["text"]))
+            ]
         if not picked:
             t_tokens = set(_RE_ALNUM_TOKENS.findall(raw_target.lower()))
             best_ln, best_score = None, 0.0
-            for ln in lines:
+            for ln in valid:
                 l_tokens = set(_RE_ALNUM_TOKENS.findall(ln["text"].lower()))
                 if l_tokens and t_tokens:
                     score = len(t_tokens & l_tokens) / max(len(t_tokens), len(l_tokens))
@@ -1929,6 +1877,8 @@ def _is_duplicate_mistake(conn, error_tag: str, error_line: str, explanation: st
 def _decode_image_bytes(raw_bytes: bytes, orig_filename: str = "") -> Image.Image:
     if not raw_bytes:
         raise HTTPException(status_code=400, detail="Invalid image upload: file is empty (0 bytes).")
+    if len(raw_bytes) > MAX_UPLOAD_BYTES:
+        raise HTTPException(status_code=413, detail="Image too large (max 10 MB).")
     if raw_bytes.lstrip()[:20].lower().startswith((b"<!doctype", b"<html", b"{")):
         raise HTTPException(status_code=400, detail="Invalid image upload: received HTML/JSON instead of an image file.")
     try:
@@ -1938,25 +1888,37 @@ def _decode_image_bytes(raw_bytes: bytes, orig_filename: str = "") -> Image.Imag
             img = ImageOps.exif_transpose(img)
         except Exception:
             pass
-        return img.convert("RGB")
+        rgb = img.convert("RGB")
+        if rgb is not img:
+            img.close()
+        if max(rgb.size) > MAX_FULL_IMAGE_DIM:
+            rgb.thumbnail((MAX_FULL_IMAGE_DIM, MAX_FULL_IMAGE_DIM), _RESAMPLE_LANCZOS)
+        return rgb
+    except HTTPException:
+        raise
     except Exception as pil_err:
         raise HTTPException(status_code=400, detail=f"Invalid image upload: {pil_err} (name={orig_filename!r})")
 
 
-def _prepare_upload_and_ocr(raw_bytes: bytes, session_id: str, orig_filename: str = "", run_ocr: bool = True):
+def _prepare_upload(raw_bytes: bytes, session_id: str, orig_filename: str = "", encode_ai: bool = True):
     img = _decode_image_bytes(raw_bytes, orig_filename)
     filename = f"{session_id}.jpg"
     img_path = UPLOAD_DIR / filename
-    img.save(img_path, format="JPEG", quality=88)
-    if not run_ocr:
-        return img, filename, [], ""
-    lines = detect_lines_ocr(img_path)
-    ai_img = draw_numbered_boxes(img, lines) if lines else img.copy()
-    if max(ai_img.size) > MAX_FULL_IMAGE_DIM:
-        ai_img.thumbnail((MAX_FULL_IMAGE_DIM, MAX_FULL_IMAGE_DIM), _RESAMPLE_LANCZOS)
-    ai_buf = io.BytesIO()
-    ai_img.save(ai_buf, format="JPEG", quality=88)
-    return img, filename, lines, base64.b64encode(ai_buf.getvalue()).decode("utf-8")
+    img.save(img_path, format="JPEG", quality=85, optimize=True)
+    _prune_old_uploads()
+    if not encode_ai:
+        img.close()
+        return None, filename, ""
+
+    # Mild contrast/sharpness boost improves handwritten exponent & fraction recognition
+    ai_img = ImageEnhance.Sharpness(ImageOps.autocontrast(img, cutoff=1)).enhance(1.3)
+    try:
+        ai_buf = io.BytesIO()
+        ai_img.save(ai_buf, format="JPEG", quality=86)
+        b64 = base64.b64encode(ai_buf.getvalue()).decode("utf-8")
+    finally:
+        ai_img.close()
+    return img, filename, b64
 
 
 @lru_cache(maxsize=1)
@@ -1972,11 +1934,17 @@ def _generate_fallback_sample_jpeg() -> bytes:
     except TypeError:
         font = ImageFont.load_default()
     y_pos = 125
-    for line in ("y = (3x^2 + 1)^4", "dy/dx = 4(3x^2 + 1)^3 * d/dx(3x^2 + 1)", "dy/dx = 4(3x^2 + 1)^3 * (3x)", "dy/dx = 12x(3x^2 + 1)^3"):
+    for line in (
+        "y = (3x^2 + 1)^4",
+        "dy/dx = 4(3x^2 + 1)^3 * d/dx(3x^2 + 1)",
+        "dy/dx = 4(3x^2 + 1)^3 * (3x)",
+        "dy/dx = 12x(3x^2 + 1)^3",
+    ):
         draw.text((130, y_pos), line, fill=(28, 36, 56), font=font)
         y_pos += 135
     buf = io.BytesIO()
-    img.save(buf, format="JPEG", quality=92)
+    img.save(buf, format="JPEG", quality=90)
+    img.close()
     return buf.getvalue()
 
 
@@ -1987,6 +1955,7 @@ def health_check():
         "primary_model": GEMINI_MODEL_PRIMARY,
         "cascade": GEMINI_MODEL_CASCADE,
         "api_key_configured": bool(GEMINI_API_KEY or os.getenv("GEMINI_API_KEY", "").strip()),
+        "ram_mode": "render-512mb-vision",
     }
 
 
@@ -2005,22 +1974,24 @@ async def check_work(file: UploadFile = File(...), language: str = Form("en-GB")
     raw_bytes = await file.read()
     cache_key = (hashlib.sha256(raw_bytes).hexdigest(), language)
     cached = _cache_get(cache_key)
+    img: Optional[Image.Image] = None
 
-    if cached is not None:
-        _, filename, _, _ = await asyncio.to_thread(_prepare_upload_and_ocr, raw_bytes, session_id, file.filename or "", False)
-        lines, raw_text, verification_out = cached
-        print("--> Cache HIT! Returned instant verified result.")
-    else:
-        img, filename, lines, b64 = await asyncio.to_thread(_prepare_upload_and_ocr, raw_bytes, session_id, file.filename or "", True)
-        print("--> RapidOCR detected lines:", [(ln["id"], ln["text"]) for ln in lines])
-        user_msg = (
-            f"This handwritten solution has {len(lines)} lines labeled [1] through [{len(lines)}] in the left margin."
-            if lines
-            else "Read the handwritten solution carefully and verify every step."
-        )
-        raw_text, verification_out = await call_cloud_llm(user_msg, b64, orig_img=img, lines=lines, language=language)
-        if _try_parse_llm_json(raw_text) is not None:
-            _cache_put(cache_key, (lines, raw_text, verification_out))
+    try:
+        if cached is not None:
+            _, filename, _ = await asyncio.to_thread(_prepare_upload, raw_bytes, session_id, file.filename or "", False)
+            del raw_bytes
+            lines, raw_text, verification_out = cached
+            print("--> Cache HIT! Returned instant verified result.")
+        else:
+            img, filename, b64 = await asyncio.to_thread(_prepare_upload, raw_bytes, session_id, file.filename or "", True)
+            del raw_bytes
+            raw_text, verification_out, lines = await call_cloud_llm(b64, orig_img=img, language=language)
+            if _try_parse_llm_json(raw_text) is not None:
+                _cache_put(cache_key, (lines, raw_text, verification_out))
+    finally:
+        if img is not None:
+            img.close()
+        gc.collect()
 
     result = parse_llm_json(raw_text)
     has_error = bool(result.get("has_error", False))
@@ -2098,10 +2069,13 @@ async def submit_answers(req: SubmitRequest):
         if len(problems) < 2:
             raise HTTPException(status_code=400, detail="This session has no practice problems.")
 
-        q1_ok, q1_hint, q2_ok, q2_hint, q1_attempts, q2_attempts = _grade_pair(row_dict, problems, req.answer_1, req.answer_2)
-        both_correct = q1_ok and q2_ok
-        mastery_updated, already_unlocked = False, bool(row_dict.get("unlocked"))
+    q1_ok, q1_hint, q2_ok, q2_hint, q1_attempts, q2_attempts = await asyncio.to_thread(
+        _grade_pair, row_dict, problems, req.answer_1, req.answer_2
+    )
+    both_correct = q1_ok and q2_ok
+    mastery_updated, already_unlocked = False, bool(row_dict.get("unlocked"))
 
+    with get_conn() as conn:
         if both_correct and not already_unlocked and row_dict.get("error_tag"):
             already_corrected = _is_duplicate_mistake(
                 conn, row_dict["error_tag"], row_dict.get("error_line_transcription") or "",
@@ -2201,8 +2175,12 @@ async def submit_drill(req: SubmitDrillRequest):
         if len(problems) < 2:
             raise HTTPException(status_code=400, detail="Drill session has no problems.")
 
-        q1_ok, q1_hint, q2_ok, q2_hint, q1_attempts, q2_attempts = _grade_pair(drill, problems, req.answer_1, req.answer_2)
-        both_correct, gain = q1_ok and q2_ok, 0.0
+    q1_ok, q1_hint, q2_ok, q2_hint, q1_attempts, q2_attempts = await asyncio.to_thread(
+        _grade_pair, drill, problems, req.answer_1, req.answer_2
+    )
+    both_correct, gain = q1_ok and q2_ok, 0.0
+
+    with get_conn() as conn:
         if both_correct and not drill.get("completed"):
             gain = 15.0 if (q1_attempts == 1 and q2_attempts == 1) else 8.0
             conn.execute(
@@ -2259,6 +2237,9 @@ def get_progress():
         history.append(item)
 
     return {"skills": skills, "history": history}
-    STATIC_DIR = BASE_DIR / "static"
+
+
+# Serve built React frontend at root (MUST remain after all /api routes)
+STATIC_DIR = BASE_DIR / "static"
 if STATIC_DIR.exists():
     app.mount("/", StaticFiles(directory=STATIC_DIR, html=True), name="frontend")

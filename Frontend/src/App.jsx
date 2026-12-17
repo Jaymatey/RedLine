@@ -165,7 +165,7 @@ const DOWNLOAD_LABELS = {
   hi: "लाल रेखा वाली छवि डाउनलोड करें",
   fr: "Télécharger l'image annotée",
   de: "Markiertes Bild herunterladen",
-  pt: "Transferir imagem anotada",
+  pt: "Transferir imagem annotada",
   id: "Unduh gambar bertanda merah",
   bn: "লাল দাগসহ ছবি ডাউনলোড করুন",
 };
@@ -1779,12 +1779,63 @@ export default function App() {
     setCalcDragging(false);
   };
 
+  const readJsonSafe = async (res) => {
+    const text = await res.text();
+    try {
+      return JSON.parse(text);
+    } catch {
+      throw new Error(
+        res.status === 502 || res.status === 503 || res.status === 504
+          ? "Server is waking up from sleep — please try again in a few seconds."
+          : `Server returned an unexpected response (${res.status}).`
+      );
+    }
+  };
+
+  const compressImageForUpload = async (inputFile) => {
+    if (!inputFile || inputFile.size < 450 * 1024) return inputFile;
+    if (!/^image\/(jpeg|jpg|png|webp)$/i.test(inputFile.type || "")) return inputFile;
+    return new Promise((resolve) => {
+      const img = new Image();
+      const objUrl = URL.createObjectURL(inputFile);
+      img.onload = () => {
+        URL.revokeObjectURL(objUrl);
+        let { width, height } = img;
+        const maxDim = 1440;
+        if (Math.max(width, height) > maxDim) {
+          const s = maxDim / Math.max(width, height);
+          width = Math.round(width * s);
+          height = Math.round(height * s);
+        }
+        const canvas = document.createElement("canvas");
+        canvas.width = width;
+        canvas.height = height;
+        const ctx = canvas.getContext("2d");
+        if (!ctx) return resolve(inputFile);
+        ctx.drawImage(img, 0, 0, width, height);
+        canvas.toBlob(
+          (blob) => {
+            if (!blob || blob.size >= inputFile.size) return resolve(inputFile);
+            resolve(new File([blob], "sheet.jpg", { type: "image/jpeg" }));
+          },
+          "image/jpeg",
+          0.86
+        );
+      };
+      img.onerror = () => {
+        URL.revokeObjectURL(objUrl);
+        resolve(inputFile);
+      };
+      img.src = objUrl;
+    });
+  };
+
   const loadProgress = async () => {
     try {
       const res = await fetch(`${API}/api/progress`);
-      if (res.ok) setProgress(await res.json());
+      if (res.ok) setProgress(await readJsonSafe(res));
     } catch {
-      /* backend unreachable */
+      /* backend unreachable or waking up */
     }
   };
 
@@ -1801,11 +1852,12 @@ export default function App() {
     setSubmitRes(null);
     setLiveStatus(t("checking"));
     try {
+      const optimizedFile = await compressImageForUpload(targetFile);
       const form = new FormData();
-      form.append("file", targetFile);
+      form.append("file", optimizedFile);
       form.append("language", lang);
       const res = await fetch(`${API}/api/check`, { method: "POST", body: form });
-      const data = await res.json();
+      const data = await readJsonSafe(res);
       if (!res.ok) throw new Error(data.detail || "Verification failed. Please try again.");
       setCheckData(data);
 
@@ -1834,7 +1886,13 @@ export default function App() {
       if (!res.ok || !res.headers.get("content-type")?.startsWith("image/")) {
         res = await fetch(`${API}/api/sample`);
       }
-      if (!res.ok) throw new Error("Could not load the sample sheet.");
+      if (!res.ok) {
+        throw new Error(
+          res.status === 502 || res.status === 503 || res.status === 504
+            ? "Server is waking up from sleep — please try again in a few seconds."
+            : "Could not load the sample sheet."
+        );
+      }
       const blob = await res.blob();
       const sampleFile = new File([blob], "sample.jpeg", {
         type: blob.type || "image/jpeg",
@@ -1872,7 +1930,7 @@ export default function App() {
           answer_2: ans2,
         }),
       });
-      const data = await res.json();
+      const data = await readJsonSafe(res);
       if (!res.ok) throw new Error(data.detail || "Could not grade answers.");
       setSubmitRes(data);
 
@@ -1915,7 +1973,7 @@ export default function App() {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ error_tag: errorTag, language: lang }),
       });
-      const data = await res.json();
+      const data = await readJsonSafe(res);
       if (!res.ok) throw new Error(data.detail || "Could not generate drill.");
       setDrillData(data);
       setDrillAns1("");
@@ -1944,7 +2002,7 @@ export default function App() {
           answer_2: drillAns2,
         }),
       });
-      const data = await res.json();
+      const data = await readJsonSafe(res);
       if (!res.ok) throw new Error(data.detail || "Could not grade drill.");
       setDrillRes(data);
       if (data.completed) loadProgress();

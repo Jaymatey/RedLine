@@ -1,0 +1,12 @@
+**/node_modules
+**/dist
+**/.venv
+**/venv
+**/__pycache__
+**/*.pyc
+**/*.db
+**/*.sqlite3
+backend/uploads
+.git
+.env
+.DS_Store
