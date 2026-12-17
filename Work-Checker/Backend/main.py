@@ -40,16 +40,26 @@ except ImportError:
     pass
 
 
-# NVIDIA NIM configuration (only NVIDIA_API_KEY is required)
+# ---------------------------------------------------------------------------
+# NVIDIA NIM Configuration (only NVIDIA_API_KEY is required)
+# Vision cascade: Kimi K3.1 Pro -> Nemotron 3.5 Super VL 120B
+# Text cascade:   Kimi K3.1 Pro -> Nemotron 3 Ultra 550B -> Nemotron 3.5 Super VL 120B
+# ---------------------------------------------------------------------------
 NVIDIA_API_KEY = os.getenv("NVIDIA_API_KEY", "").strip()
 NVIDIA_BASE_URL = os.getenv(
     "NVIDIA_BASE_URL", "https://integrate.api.nvidia.com/v1/chat/completions"
 ).strip()
 NVIDIA_VISION_MODEL = os.getenv(
-    "NVIDIA_VISION_MODEL", "nvidia/nemotron-3.5-super-vl-120b-a12b"
+    "NVIDIA_VISION_MODEL", "moonshotai/kimi-k3.1-pro"
 ).strip()
 NVIDIA_TEXT_MODEL = os.getenv(
-    "NVIDIA_TEXT_MODEL", "nvidia/nemotron-3.5-super-vl-120b-a12b"
+    "NVIDIA_TEXT_MODEL", "moonshotai/kimi-k3.1-pro"
+).strip()
+NVIDIA_VISION_FALLBACK = os.getenv(
+    "NVIDIA_VISION_FALLBACK", "nvidia/nemotron-3.5-super-vl-120b-a12b"
+).strip()
+NVIDIA_TEXT_FALLBACK = os.getenv(
+    "NVIDIA_TEXT_FALLBACK", "nvidia/nemotron-3-ultra-550b-a55b"
 ).strip()
 NVIDIA_ENABLE_THINKING = os.getenv("NVIDIA_ENABLE_THINKING", "false").strip().lower() in (
     "1",
@@ -57,11 +67,16 @@ NVIDIA_ENABLE_THINKING = os.getenv("NVIDIA_ENABLE_THINKING", "false").strip().lo
     "yes",
 )
 
-NVIDIA_VISION_CASCADE = [m for m in (NVIDIA_VISION_MODEL,) if m]
-NVIDIA_TEXT_CASCADE: List[str] = []
-for _m in (NVIDIA_TEXT_MODEL, NVIDIA_VISION_MODEL):
-    if _m and _m not in NVIDIA_TEXT_CASCADE:
-        NVIDIA_TEXT_CASCADE.append(_m)
+NVIDIA_VISION_CASCADE = [
+    m for m in dict.fromkeys((NVIDIA_VISION_MODEL, NVIDIA_VISION_FALLBACK)) if m
+]
+NVIDIA_TEXT_CASCADE = [
+    m
+    for m in dict.fromkeys(
+        (NVIDIA_TEXT_MODEL, NVIDIA_TEXT_FALLBACK, NVIDIA_VISION_FALLBACK)
+    )
+    if m
+]
 
 ALLOWED_ORIGINS = [
     o.strip() for o in os.getenv("ALLOWED_ORIGINS", "*").split(",") if o.strip()
@@ -139,6 +154,10 @@ _RE_PROMPT_PREFIX = re.compile(
     r"Find(?:\s+the\s+(?:derivative|integral|value|limit)\s+of)?|What\s+is)\s+(.+)$",
     re.IGNORECASE,
 )
+_RE_LEADING_DELIM = re.compile(
+    r"^(Differentiate|Integrate|Solve|Simplify|Evaluate|Factor|Compute|Calculate|Expand|Determine|Find)\s*[;:]\s*",
+    re.IGNORECASE,
+)
 _RE_MATH_SIGNAL = re.compile(
     r"\\(?:frac|dfrac|tfrac|sqrt|int|iint|iiint|oint|sum|prod|lim|sin|cos|tan|cot|sec|csc|"
     r"arcsin|arccos|arctan|ln|log|exp|pm|mp|times|div|cdot|leq|le|geq|ge|neq|ne|approx|"
@@ -146,77 +165,129 @@ _RE_MATH_SIGNAL = re.compile(
     r"|\^|\*\*|\bsqrt\s*\(|\bAbs\s*\(|<=|>=|!=|\+-|\+/-"
 )
 _RE_PROSE_ARC_FUNC = re.compile(r"\b(?:arc|a)(sin|cos|tan|cot|sec|csc)\b", re.IGNORECASE)
+_RE_UNSOLVABLE_DRILL = re.compile(
+    r"\b(?:prove|show\s+that|verify\s+that|demonstrate\s+that|explain\s+why|describe\s+how)\b",
+    re.IGNORECASE,
+)
+_RE_NON_ANSWER = re.compile(r"^(?:proved|proven|qed|q\.e\.d\.|shown|verified|true|n/a|none)$", re.IGNORECASE)
 
-STAGE1_COMBINED_PROMPT = """You are reading a student's handwritten or typed STEM/CS solution sheet from top to bottom.
+# ---------------------------------------------------------------------------
+# Universal STEM Prompts (Domain-General, Neuro-Symbolic Grounded)
+# ---------------------------------------------------------------------------
+STAGE1_COMBINED_PROMPT = """You are reading a student's handwritten or typed STEM or Computer Science solution sheet from top to bottom.
 Perform BOTH tasks in ONE JSON response:
-1. "lines": Segment EVERY distinct horizontal step/line in top-to-bottom order as sequential integers id = 1, 2, 3, ...
-  - "text": Transcribe the line verbatim as plain text/LaTeX (or exact code). Skip blank margins; if a top line is a page header/date, label it "(header)" rather than merging it into line 1's math. Inspect fractions, stacked numerators/denominators, exponents (including powers on fractions like (\\frac{1}{3})^2), inverses ^{-1}, primes, subscripts, radicals, signs, and units closely. Use notation established in line 1 to disambiguate similar handwritten glyphs. NEVER silently fix student mistakes.
-  - "box_2d": Return the tight 2D bounding box [ymin, xmin, ymax, xmax] normalized as integers from 0 to 1000 relative to the full image (top-left is [0, 0], bottom-right is [1000, 1000]) enclosing ONLY that specific horizontal line (including full stacked fractions on that line) so a red underline lands cleanly right beneath it.
-2. "verify_code": Write ONE compact Python 3 SymPy verification snippet covering EVERY step line 2..N (skip headers, problem statement, prose-only lines).
-Already pre-imported (do NOT redefine): sp, math, single-letter Latin/Greek symbols (alpha, beta, gamma, delta, theta, phi, psi, omega, lam, mu, rho, sigma), trig/inverse-trig/hyperbolic/log/sqrt/exp/Rational/Abs/diff/integrate/limit/oo/factorial/binomial, and 5 helpers:
-- Indefinite integral (NEVER integrate yourself): verify_integral(integrand, {2: ('integral', e2), 3: ('result', e3), ...}, var=x)
-- Derivative (skip y=... restatements): verify_derivative(original_expr, {3: e3, ...}, var=x)
-- Simplification / identity / symbolic physics: verify_equiv(target_expr, {2: e2, ...})
-- Equation chain / solving / proof (LHS = RHS): verify_equations(subs_dict, {2: (lhs2, rhs2), ...})
-- Numeric Physics/Chemistry, definite integrals/limits, combinatorics, CS traces: verify_values({2: (student_val, true_val), ...})
-- Purely conceptual text with nothing to compute: set "verify_code" to "SKIP".
-STRICT CODE RULES: Use ONE single helper call for the entire sheet (for derivatives, ALWAYS call verify_derivative(original_expr, {3: expr3, 4: expr4, ...}, var=x) with EVERY step in one dict—NEVER call verify_equiv comparing a step to itself). Plain integer dict keys, literal student expressions (never fix mistakes), Rational(p, q) for fractions, ** for powers, zero comments.
+
+1. "lines": Segment EVERY distinct horizontal step/line in strict top-to-bottom order as sequential integers id = 1, 2, 3, ...
+  - "text": Transcribe the line VERBATIM as plain text/LaTeX (or exact code).
+    * Skip blank margins. If a top line is only a page header, date, or title, label it "(header)" rather than merging it into line 1's problem statement.
+    * Inspect EVERY glyph with extreme care: stacked fractions, exponents (including powers on parenthesized expressions or fractions), inverse superscripts (^{-1} vs no ^{-1}), primes (', ''), subscripts, radicals, integration/summation bounds, +/- signs, decimal points, chemical subscripts/charges, physical units, and code operators (=, ==, <=, <, indentation).
+    * Use notation established in the given statement and earlier lines to disambiguate similar handwritten glyphs (e.g. 2 vs z, x vs alpha, 1 vs l, 5 vs s, t vs +, u vs v, n vs h).
+    * NEVER silently auto-correct a student's mistake! If the student omitted ^{-1}, dropped a sign, used the wrong coefficient, mis-balanced an equation, or wrote an off-by-one loop bound, transcribe EXACTLY what is on the page.
+  - "box_2d": Return the tight 2D bounding box [ymin, xmin, ymax, xmax] as integers from 0 to 1000 relative to the full image (top-left is [0, 0], bottom-right is [1000, 1000]) enclosing the FULL horizontal width and vertical height (including full stacked fractions, exponents, and arrows) of ONLY that specific line, so a red underline lands cleanly right beneath it.
+
+2. "verify_code": Write ONE compact Python 3 SymPy verification snippet covering EVERY computational/mathematical step line 2..N (skip headers, problem statement restatements unless needed as given, and prose-only connective sentences like "differentiating both sides").
+Already pre-imported (do NOT redefine): sp, math, single-letter Latin/Greek symbols (alpha, beta, gamma, delta, theta, phi, psi, omega, lam, mu, rho, sigma), trig/inverse-trig (sin, cos, tan, cot, sec, csc, asin, acos, atan, acot, asec, acsc, arcsin, arccos, arctan, arccot), hyperbolic (sinh, cosh, tanh), log, ln, sqrt, exp, pi, E, Rational, Abs, diff, integrate, limit, oo, factorial, binomial, and 5 helpers:
+- Indefinite integrals (NEVER integrate manually; let SymPy differentiate):
+  verify_integral(original_integrand, {2: ('integral', e2), 3: ('result', e3), ...}, var=x)
+- Explicit derivatives (single function y = f(x)):
+  verify_derivative(original_expr, {2: e2, 3: e3, ...}, var=x)
+- Algebraic/trig/symbolic simplifications, identities, symbolic Physics derivations:
+  verify_equiv(target_expr, {2: e2, 3: e3, ...})
+- Equations, solving, substitution chains, implicit differentiation, proofs (LHS = RHS):
+  verify_equations(subs_dict, {1: (given_lhs, given_rhs), 2: (lhs2, rhs2), ...})
+  * CRITICAL FOR verify_equations:
+    (a) ALWAYS include the original given equation as key 1 (or pass given=(given_lhs, given_rhs)) so the harness validates your test point first.
+    (b) subs_dict MUST mathematically satisfy the given relation and any variable substitutions (choose real free-variable values in the valid domain and COMPUTE every dependent variable/parameter from them — NEVER assign independent arbitrary values to constrained parameters).
+    (c) If ONE line contains multiple chained equations (e.g. "A = B => C = D"), pass a LIST of pairs for that line: k: [(lhs1, rhs1), (lhs2, rhs2)] so EVERY claim on that line is verified.
+    (d) Translate inverse functions literally (e.g. cot^{-1}(a) -> acot(a), whereas cot(a) -> cot(a) — NEVER fix a missing ^{-1}).
+- Numeric Physics/Chemistry (kinematics, forces, circuits, thermodynamics, stoichiometry, pH, molarity), definite integrals/limits, combinatorics, probability, and CS execution/loop/recursion traces:
+  verify_values({2: (student_val, true_val), ...})
+- Purely conceptual prose with nothing verifiable: set "verify_code" to "SKIP".
+
+STRICT CODE RULES:
+- Use ONE single helper call covering ALL computational step lines from 2 through N in one dictionary (never omit the final line N).
+- NEVER compare a student step against itself or modify the student's expression to match the right answer.
+- Plain integer dictionary keys (1, 2, 3, ...), literal student expressions, Rational(p, q) for fractions, ** for powers, zero comments.
 
 Output ONLY valid JSON:
 {"lines":[{"id":1,"text":"...","box_2d":[100,120,165,640]}],"verify_code":"..."}"""
 
 VERIFY_PROMPT = (
-    "Write ONE compact Python 3 verification snippet covering EVERY step line [2]..[N] "
-    "(plain integer keys, literal student expressions—NEVER fix student errors, Rational(p, q) for fractions, ** for powers, zero comments).\n"
-    "Pre-imported: sp, math, Latin/Greek symbols, trig/log/sqrt/exp/Rational/Abs/diff/integrate/limit/oo/factorial/binomial, and 5 helpers:\n"
-    "1. Indefinite integral: verify_integral(integrand, {2: ('integral'|'result', expr), ...}, var=x)\n"
-    "2. Derivative: verify_derivative(original_expr, {k: expr, ...}, var=x)\n"
-    "3. Simplification/identity: verify_equiv(target_expr, {k: expr, ...})\n"
-    "4. Equation chain (LHS=RHS): verify_equations(subs_dict, {k: (lhs, rhs), ...})\n"
-    "5. Numeric/definite/CS traces: verify_values({k: (student_val, true_val), ...})\n"
-    "6. Purely conceptual: output ONLY SKIP.\n"
-    "CRITICAL: Use ONE single helper call covering ALL step lines in one dict (e.g. verify_derivative((3*x**2+1)**4, {3: ..., 4: ..., 5: ...}, var=x)). NEVER compare a step to itself with verify_equiv.\n"
+    "Write ONE compact Python 3 verification snippet covering EVERY computational/mathematical step line [2]..[N] "
+    "(plain integer keys, literal student expressions—NEVER fix student mistakes, Rational(p, q) for fractions, ** for powers, zero comments).\n"
+    "Pre-imported: sp, math, Latin/Greek symbols, trig/inverse-trig (asin..acot, arcsin..arccot), hyperbolic, log/ln/sqrt/exp/pi/E/Rational/Abs/diff/integrate/limit/oo/factorial/binomial, and 5 helpers:\n"
+    "1. Indefinite integral (let SymPy differentiate): verify_integral(integrand, {2: ('integral'|'result', expr), ...}, var=x)\n"
+    "2. Explicit derivative: verify_derivative(original_expr, {k: expr, ...}, var=x)\n"
+    "3. Simplification / identity / symbolic derivation: verify_equiv(target_expr, {k: expr, ...})\n"
+    "4. Equation chain / solving / substitution proof / implicit relation (LHS=RHS): verify_equations(subs_dict, {1: (given_lhs, given_rhs), 2: (lhs2, rhs2), ...})\n"
+    "   - Always include key 1 (the given relation) so subs_dict is validated.\n"
+    "   - subs_dict MUST satisfy the given relation and all substitutions: compute dependent variables/parameters from chosen free variables in the valid real domain; NEVER guess arbitrary values for constrained parameters.\n"
+    "   - If one line has multiple equations (e.g. A = B => C = D), pass a list of pairs: k: [(lhs1, rhs1), (lhs2, rhs2)].\n"
+    "   - Distinguish inverse functions (acot/asin/atan) from regular functions (cot/sin/tan) literally as written.\n"
+    "5. Numeric Physics/Chemistry, definite integrals/limits, combinatorics, CS traces: verify_values({k: (student_val, true_val), ...})\n"
+    "6. Purely conceptual text with nothing computable: output ONLY SKIP.\n"
+    "CRITICAL: Use ONE single helper call covering ALL step lines through the final line N in one dict. NEVER compare a step to itself.\n"
     "Output ONLY one fenced Python code block (or SKIP)."
 )
 
 ZOOM_LINE_PROMPT = (
-    "You are verifying ONE zoomed-in line from a student's handwritten work against a rough full-page read.\n"
-    "If two images are provided, Image 1 is the LEFT half and Image 2 is the RIGHT half with overlap (do not duplicate overlapped symbols).\n"
-    "Use the notation context to disambiguate lookalike glyphs, keep intact symbols, and fix ONLY misread digits, fractions, exponents, inverses ^{-1}, subscripts, radicals, units, or signs.\n"
-    "NEVER drop the start/end of the line and NEVER fix the student's actual mistakes.\n"
-    "Output ONLY the single verified line (no line number, no explanation, no $$ wrapper)."
+    "You are verifying ONE zoomed-in line from a student's handwritten or typed STEM/CS work against a rough full-page transcription.\n"
+    "If two images are provided, Image 1 is the LEFT half and Image 2 is the RIGHT half of the same line with overlap (do not duplicate overlapped symbols).\n"
+    "Use the surrounding notation context to disambiguate lookalike handwritten glyphs, keep intact parts untouched, and fix ONLY genuinely misread digits, fractions, exponents, inverse superscripts (^{-1}), primes, subscripts, radicals, signs, units, or code operators.\n"
+    "NEVER drop the beginning or end of the line, and NEVER correct the student's actual mathematical/scientific/coding mistake.\n"
+    "Output ONLY the single verified line (no line number prefix, no commentary, no $$ wrapper)."
 )
 
-SYSTEM_PROMPT = """You are a strict, precise STEM and Computer Science grader. Output ONLY valid JSON.
+SYSTEM_PROMPT = """You are a strict, authoritative STEM and Computer Science grader and Socratic tutor. Output ONLY valid JSON.
 
-RULES:
-1. AUTHORITATIVE SYMPY VERIFIER: Treat MATCH and MISMATCH results in the SymPy log as 100% mathematically authoritative ground truth. NEVER dispute or override a MISMATCH. Identify the FIRST erroneous step line (never headers or original given statement [1]).
-2. OCR LOOKALIKE GUARDRAIL: Never flag an isolated visually ambiguous glyph swap as a student mistake if surrounding lines use the original symbol consistently.
-3. NO-ERROR CASE: Only set has_error=false if EVERY step line up to the final line is valid. If false, set error fields to null, error_line_ids=[], practice_scratchpad="", practice_problems=[].
+CORE GRADING RULES (ZERO FALSE POSITIVES):
+1. AUTHORITATIVE SYMPY VERIFIER: Treat MATCH and MISMATCH results in the SymPy log as 100% mathematically authoritative ground truth.
+   - NEVER dispute or override a confirmed MISMATCH.
+   - NEVER flag a line marked MATCH as a computational error unless there is a concrete non-symbolic flaw (lost/extraneous roots, division by zero, reversed inequality sign, wrong physical units/dimensions, wrong chemical balancing/charges, or a real code edge-case bug).
+   - ALWAYS identify the FIRST erroneous step line (never headers, never the given problem statement [1], and never a downstream consequence of an earlier error).
+2. HANDWRITING & NOTATION GUARDRAILS:
+   - Never flag an isolated visually ambiguous glyph swap as a student mistake if surrounding lines use the original symbol consistently.
+   - Never penalize valid alternative methods, skipped trivial arithmetic steps, equivalent algebraic/trig forms, or omitted constant "+ C" in intermediate lines if the final step is valid.
+   - Never flag a prose-only transition sentence (e.g. "Differentiating both sides w.r.t. x") unless it states a false mathematical claim.
+3. NO-ERROR CASE:
+   - Set has_error=false ONLY if EVERY step line up to and including the final answer is valid.
+   - When has_error=false, set error_line_transcription=null, error_line_ids=[], error_tag=null, error_display_name=null, hidden_explanation=null, practice_scratchpad="", practice_problems=[].
 4. ERROR CASE:
-  - Put plain integer line number(s) of the FIRST erroneous line in error_line_ids and copy that line into error_line_transcription.
-  - subject must be one of: "Mathematics", "Physics", "Chemistry", "Biology", "Computer Science"; topic = specific subtopic; error_tag = reusable snake_case tag.
-  - hidden_explanation: crisp 1-2 sentences comparing the erroneous line directly against the previous valid line.
-  - Generate EXACTLY TWO short, single-line practice problems (under 12 words each, NO newlines) testing the exact same rule with DIFFERENT numbers/expressions. Solve both carefully from scratch in practice_scratchpad first so expected_answer and hint are 100% accurate.
-  - NO-SPOILER RULE: Questions and hints must NOT reveal the mistake from the uploaded sheet. Keep each hint under 18 words, nudging only the next step for THAT practice problem.
-  - CLEAN ANSWERS & LATEX: Wrap math in single $...$ (NEVER $$...$$). Escape backslashes in JSON. Pick clean exact answers (integers, simplified fractions, decimals, simple algebra, or standard unit-circle angles—NEVER awkward unevaluated inverse functions like arccot(3)). Never write computer names like arccot/arcsin in prose—use $\\cot^{-1}$, $\\sin^{-1}$. Use PLAIN ASCII ONLY in expected_answer and accepted_answers. Generic format description only in answer_format_hint.
+   - Put the plain integer line number(s) of the FIRST erroneous step in error_line_ids and copy that line verbatim into error_line_transcription.
+   - subject MUST be one of: "Mathematics", "Physics", "Chemistry", "Biology", "Computer Science".
+   - topic = concise specific subtopic; error_tag = reusable snake_case tag; error_display_name = clear 2-5 word title.
+   - hidden_explanation: crisp, crystal-clear 1-2 sentences comparing the erroneous line directly against the previous valid line and showing the exact right transformation.
+5. SOCRATIC PRACTICE DRILLS (STRICT SOLVABILITY):
+   - Generate EXACTLY TWO short, single-line, COMPUTABLE practice problems (under 14 words each, NO newlines) testing the EXACT same concept/rule with DIFFERENT numbers or expressions.
+   - NEVER write "Prove...", "Show that...", "Verify that...", or open-ended essay questions! Every question MUST ask for a concrete, typeable answer (e.g. "Differentiate...", "Evaluate...", "Solve for $x$...", "Find...", "Simplify...", "Compute...", "What is the output of...").
+   - Solve BOTH problems completely from scratch inside practice_scratchpad FIRST, checking every sign and coefficient, so expected_answer and accepted_answers are 100% verified.
+   - NO-SPOILER RULE: Neither the questions nor the hints may reveal what went wrong on the student's uploaded sheet. Keep each hint under 18 words, nudging only the next step for THAT practice problem.
+   - CLEAN FORMATTING: Wrap math in single $...$ (NEVER $$...$$). Escape all backslashes properly in JSON. Never put a semicolon or colon right after the action verb (write "Differentiate $y = ...$", NOT "Differentiate; $y = ...$"). Use standard LaTeX ($\\sin^{-1}$, $\\cot^{-1}$) in prose, NEVER raw computer names like arcsin/arccot. Pick clean exact answers (integers, simplified fractions, decimals, clean algebra, or standard angles). Use PLAIN ASCII ONLY in expected_answer and accepted_answers. Keep answer_format_hint generic (e.g. "simplified expression", "integer", "fraction", "number with unit").
 
 JSON SCHEMA:
 {"has_error":bool,"error_line_transcription":str|null,"error_line_ids":[int],"subject":str,"topic":str,"error_tag":str|null,"error_display_name":str|null,"hidden_explanation":str|null,"practice_scratchpad":str,"practice_problems":[{"id":1,"question":str,"answer_format_hint":str,"hint":str,"expected_answer":str,"accepted_answers":[str]},{"id":2,"question":str,"answer_format_hint":str,"hint":str,"expected_answer":str,"accepted_answers":[str]}]}"""
 
-DRILL_PROMPT = """You are a precise STEM/CS tutor. Generate EXACTLY TWO fresh, concise, single-line practice problems (under 12 words each, NO newlines; hint under 18 words) specifically training the given weak skill.
-Verify both answers carefully in practice_scratchpad first. Wrap math in single $...$ (NEVER $$...$$) with proper LaTeX ($\\sin^{-1}$, $\\cot^{-1}$, never raw arcsin/arccot). Design problems with clean numeric, simplified fraction, algebraic, or standard exact answers. Plain ASCII ONLY in expected_answer and accepted_answers. Generic answer_format_hint only.
+DRILL_PROMPT = """You are a precise STEM and Computer Science tutor. Generate EXACTLY TWO fresh, concise, single-line, COMPUTABLE practice problems (under 14 words each, NO newlines; hint under 18 words) specifically training the given weak skill.
+NEVER write "Prove...", "Show that...", or open-ended questions—each problem MUST have a concrete, typeable answer.
+Solve and verify both answers step-by-step in practice_scratchpad first. Wrap math in single $...$ (NEVER $$...$$) with clean LaTeX ($\\sin^{-1}$, $\\cot^{-1}$, never raw arcsin/arccot). Write clean phrasing like "Differentiate $y = ...$" (no semicolon after the verb). Plain ASCII ONLY in expected_answer and accepted_answers. Generic answer_format_hint only.
 Output ONLY valid JSON:
 {"practice_scratchpad":str,"practice_problems":[{"id":1,"question":str,"answer_format_hint":str,"hint":str,"expected_answer":str,"accepted_answers":[str]},{"id":2,"question":str,"answer_format_hint":str,"hint":str,"expected_answer":str,"accepted_answers":[str]}]}"""
 
-VISUAL_RECHECK_PROMPT = """Second-pass visual & logical audit (first pass found NO errors). Compare the image directly against transcription [1]..[N].
-Check: (1) Did transcription silently auto-correct a student's actual mistake (wrong sign, coefficient, missing exponent/inverse ^{-1}, denominator, or final answer)? (2) Any non-symbolic flaw (lost roots, division by zero, wrong units/limits, code bug)?
-Ignore harmless handwriting ambiguity or equivalent notation. Never flag headers or given line [1].
+VISUAL_RECHECK_PROMPT = """Second-pass visual & logical audit (first pass found NO errors). Compare the numbered image directly against transcription [1]..[N].
+Check strictly for:
+(1) Silent OCR auto-correction of a real student mistake (wrong sign, wrong coefficient, missing exponent or inverse ^{-1}, wrong denominator/numerator, wrong chemical subscript/coefficient, wrong code operator, or wrong final answer).
+(2) Any concrete non-symbolic flaw (lost/extraneous roots, division by zero, flipped inequality, wrong units/dimensions, wrong integration/summation limits, or code edge-case bug).
+Ignore harmless handwriting ambiguity, equivalent notation, or stylistic differences. Never flag headers or given line [1].
 Output ONLY valid JSON:
 {"confirmed_clean":bool,"subject":"Mathematics"|"Physics"|"Chemistry"|"Biology"|"Computer Science","topic":str,"ocr_autocorrected_line_id":int|null,"logical_error_line_id":int|null,"reason":str|null}"""
 
-LOGIC_RECHECK_PROMPT = """Adversarial logical audit (first pass found NO errors). Check steps [2]..[N] for subtle flaws numeric sampling can miss: lost/extraneous roots (missing ±, dividing by a variable that could be 0), inequality sign flips, unit/dimensional/bound errors, or CS edge-case bugs.
-Do NOT dispute SymPy MATCH lines unless there is a concrete domain/root/unit/condition flaw. Never flag line [1].
+LOGIC_RECHECK_PROMPT = """Adversarial logical & domain audit (first pass found NO errors). Inspect steps [2]..[N] across Mathematics, Physics, Chemistry, Biology, or Computer Science for subtle flaws numeric sampling can miss:
+- Lost or extraneous roots (missing ±, squaring both sides without checking, dividing by an expression that can equal 0)
+- Reversed or dropped inequality signs, domain violations (log/sqrt of negative, division by zero)
+- Missing inverse function notation (e.g. writing f(a) instead of f^{-1}(a)) or constant-of-integration / boundary-condition errors
+- Physical unit/dimensional inconsistency, vector direction/sign convention errors, unbalanced chemical equations or wrong charge conservation
+- Computer science off-by-one bounds, mutation/aliasing, integer vs float division, or base-case bugs
+Do NOT dispute SymPy MATCH lines unless there is a concrete domain, root, sign, unit, or logic flaw. Never flag line [1].
 Output ONLY valid JSON:
 {"confirmed_clean":bool,"subject":"Mathematics"|"Physics"|"Chemistry"|"Biology"|"Computer Science","topic":str,"error_line_id":int|null,"reason":str|null}"""
 
@@ -237,6 +308,7 @@ sqrt, log, ln = sp.sqrt, sp.log, sp.log
 sin, cos, tan, cot, sec, csc = sp.sin, sp.cos, sp.tan, sp.cot, sp.sec, sp.csc
 asin, acos, atan, acot, asec, acsc = sp.asin, sp.acos, sp.atan, sp.acot, sp.asec, sp.acsc
 arcsin, arccos, arctan, arccot = sp.asin, sp.acos, sp.atan, sp.acot
+arcsec, arccsc = sp.asec, sp.acsc
 sinh, cosh, tanh = sp.sinh, sp.cosh, sp.tanh
 exp, pi, E, Abs, Rational = sp.exp, sp.pi, sp.E, sp.Abs, sp.Rational
 diff, integrate, limit, oo, factorial, binomial = (
@@ -405,24 +477,49 @@ def verify_equiv(target_expr, steps, var=None):
         except Exception as e:
             print(f"Line [{k_id}]: SKIP ({e})")
 
-def verify_equations(subs_dict, steps):
-    for k_id in sorted(steps, key=_line_num):
+def _check_eq_pairs(pairs, subs_dict):
+    last_l, last_r = 0.0, 0.0
+    for lhs, rhs in pairs:
+        last_l = _eval_real(sp.sympify(lhs), subs_dict)
+        last_r = _eval_real(sp.sympify(rhs), subs_dict)
+        if abs(last_l - last_r) > max(1e-3, 1e-3 * max(abs(last_l), abs(last_r))):
+            return False, (lhs, rhs), last_l, last_r
+    return True, None, last_l, last_r
+
+def verify_equations(subs_dict, steps, given=None):
+    if given is not None:
+        g_pairs = given if isinstance(given, list) else [given]
+        ok_g, _, gl, gr = _check_eq_pairs(g_pairs, subs_dict)
+        if not ok_g:
+            raise ValueError(
+                f"Invalid subs_dict: does not satisfy given relation ({gl:.4f} != {gr:.4f}); "
+                "compute dependent parameters from free variables."
+            )
+
+    ordered_ids = sorted(steps, key=_line_num)
+    for k_id in ordered_ids:
         item = steps[k_id]
         pairs = item if isinstance(item, list) else [item]
         try:
-            ok, bad_pair, last_l, last_r = True, None, 0.0, 0.0
-            for lhs, rhs in pairs:
-                last_l = _eval_real(sp.sympify(lhs), subs_dict)
-                last_r = _eval_real(sp.sympify(rhs), subs_dict)
-                if abs(last_l - last_r) > max(1e-3, 1e-3 * max(abs(last_l), abs(last_r))):
-                    ok, bad_pair = False, (lhs, rhs)
-                    break
+            ok, bad_pair, last_l, last_r = _check_eq_pairs(pairs, subs_dict)
+            if _line_num(k_id) == 1:
+                if not ok:
+                    raise ValueError(
+                        f"Invalid subs_dict: does not satisfy Line [1] given relation ({last_l:.4f} != {last_r:.4f}); "
+                        "compute dependent parameters from free variables."
+                    )
+                print(f"Line [1]: MATCH (given relation verified: lhs={last_l:.4f}, rhs={last_r:.4f})")
+                continue
             if ok:
                 print(f"Line [{k_id}]: MATCH (lhs={last_l:.4f}, rhs={last_r:.4f})")
             else:
                 print(f"Line [{k_id}]: MISMATCH (lhs={last_l:.4f}, rhs={last_r:.4f})")
                 if bad_pair is not None:
                     print(f"  -> Failed equation on Line [{k_id}]: {bad_pair[0]} != {bad_pair[1]}")
+        except ValueError as ve:
+            if "Invalid subs_dict" in str(ve):
+                raise
+            print(f"Line [{k_id}]: SKIP ({ve})")
         except Exception as e:
             print(f"Line [{k_id}]: SKIP ({e})")
 
@@ -724,7 +821,7 @@ async def lifespan(_app: FastAPI):
     global _http_client
     init_db()
     _refresh_table_cols()
-    timeout = httpx.Timeout(connect=10.0, read=90.0, write=30.0, pool=10.0)
+    timeout = httpx.Timeout(connect=10.0, read=95.0, write=30.0, pool=10.0)
     limits = httpx.Limits(max_keepalive_connections=8, max_connections=16)
     _http_client = httpx.AsyncClient(timeout=timeout, limits=limits)
     try:
@@ -821,6 +918,16 @@ def run_safe_python_verifier(raw_reply: str) -> Tuple[str, str]:
     return _sympy_worker.run(code)
 
 
+def _apply_model_thinking_params(payload: dict, model_name: str, enable_thinking: bool) -> None:
+    low_name = model_name.lower()
+    if "nemotron-3-ultra" in low_name:
+        payload["reasoning_effort"] = "medium" if enable_thinking else "none"
+    elif "super-vl" in low_name or "kimi" in low_name:
+        payload["reasoning_effort"] = "low" if enable_thinking else "none"
+    else:
+        payload["chat_template_kwargs"] = {"enable_thinking": enable_thinking}
+
+
 async def _llm_chat(
     client: httpx.AsyncClient,
     system_prompt: str,
@@ -881,13 +988,10 @@ async def _llm_chat(
             "model": model_name,
             "messages": messages,
             "max_tokens": max(max_tokens, 8192) if enable_thinking else max_tokens,
-            "temperature": 0.6 if enable_thinking else 0.2,
+            "temperature": 0.6 if enable_thinking else 0.15,
             "stream": False,
         }
-        if "super-vl" in model_name:
-            payload["reasoning_effort"] = "low" if enable_thinking else "none"
-        else:
-            payload["chat_template_kwargs"] = {"enable_thinking": enable_thinking}
+        _apply_model_thinking_params(payload, model_name, enable_thinking)
 
         has_fallback_left = m_idx < len(models_to_try) - 1
 
@@ -896,6 +1000,9 @@ async def _llm_chat(
                 resp = await client.post(NVIDIA_BASE_URL, headers=headers, json=payload)
             except httpx.HTTPError as net_err:
                 last_status, last_text = 503, str(net_err)
+                if has_fallback_left and attempt == 0:
+                    print(f"--> {stage_label} ({model_name}) network error; failing over...")
+                    break
                 await asyncio.sleep(1.5)
                 continue
 
@@ -917,8 +1024,8 @@ async def _llm_chat(
                     return content
                 last_status = 502
                 last_text = f"Empty content (finish_reason={choice.get('finish_reason')})"
-                if attempt == 0 and payload.get("max_tokens", 4096) < 8192:
-                    payload["max_tokens"] = 8192
+                if attempt == 0:
+                    payload["max_tokens"] = max(8192, int(payload.get("max_tokens", 4096)))
                     payload.pop("reasoning_effort", None)
                     payload["chat_template_kwargs"] = {"enable_thinking": False}
                     continue
@@ -942,6 +1049,11 @@ async def _llm_chat(
                 payload.pop("chat_template_kwargs", None)
                 continue
 
+            if resp.status_code == 404:
+                _MODEL_COOLDOWN_UNTIL[model_name] = time.monotonic() + 600.0
+                print(f"--> {stage_label} ({model_name}) HTTP 404 (endpoint not enabled for account); cooling down 10m...")
+                break
+
             if resp.status_code == 429:
                 _MODEL_COOLDOWN_UNTIL[model_name] = time.monotonic() + 60.0
                 if has_fallback_left:
@@ -952,7 +1064,10 @@ async def _llm_chat(
                 await asyncio.sleep(wait_s)
                 continue
 
-            if resp.status_code in (502, 503, 504):
+            if resp.status_code in (502, 503, 504, 529):
+                if has_fallback_left:
+                    print(f"--> {stage_label} ({model_name}) HTTP {resp.status_code}; failing over...")
+                    break
                 await asyncio.sleep(1.5 * (attempt + 1))
                 continue
 
@@ -967,19 +1082,34 @@ async def _llm_chat(
     return ""
 
 
-def _raw_box_4(raw_box) -> Optional[Tuple[int, int, int, int]]:
+def _raw_box_4(raw_box, img_size: Optional[Tuple[int, int]] = None) -> Optional[Tuple[int, int, int, int]]:
     if not isinstance(raw_box, (list, tuple)) or len(raw_box) < 4:
         return None
     try:
         floats = [float(v) for v in raw_box[:4]]
     except (TypeError, ValueError):
         return None
-    scale = 1000.0 if max(floats) <= 1.5 else 1.0
-    vals = [max(0, min(1000, round(v * scale))) for v in floats]
+    mx = max(floats)
+    if mx <= 1.5:
+        vals = [max(0, min(1000, round(v * 1000.0))) for v in floats]
+    elif mx > 1005 and img_size and img_size[0] > 0 and img_size[1] > 0:
+        w, h = img_size
+        vals = [
+            max(0, min(1000, round(floats[0] * 1000.0 / w))),
+            max(0, min(1000, round(floats[1] * 1000.0 / h))),
+            max(0, min(1000, round(floats[2] * 1000.0 / w))),
+            max(0, min(1000, round(floats[3] * 1000.0 / h))),
+        ]
+    else:
+        vals = [max(0, min(1000, round(v))) for v in floats]
     return vals[0], vals[1], vals[2], vals[3]
 
 
 def _normalize_line_boxes(parsed_entries: List[dict]) -> List[dict]:
+    """Convert raw 4-tuples to canonical (ymin, xmin, ymax, xmax) in 0..1000.
+    Auto-detects [xmin, ymin, xmax, ymax] vs [ymin, xmin, ymax, xmax] across all
+    lines using vertical monotonicity, vertical center spread, and aspect ratios.
+    """
     valid_raw = []
     for e in parsed_entries:
         rb = e.get("_raw_box")
@@ -996,12 +1126,14 @@ def _normalize_line_boxes(parsed_entries: List[dict]) -> List[dict]:
             ordered = sorted(valid_raw, key=lambda t: t[0])
             y_xyxy = [(b + d) / 2.0 for _, a, b, c, d in ordered]
             y_yxyx = [(a + c) / 2.0 for _, a, b, c, d in ordered]
-            xyxy_score += sum(3 for i in range(len(y_xyxy) - 1) if y_xyxy[i + 1] > y_xyxy[i] + 10)
-            yxyx_score += sum(3 for i in range(len(y_yxyx) - 1) if y_yxyx[i + 1] > y_yxyx[i] + 10)
-            if (max(y_xyxy) - min(y_xyxy)) > (max(y_yxyx) - min(y_yxyx)) + 40:
-                xyxy_score += 2
-            elif (max(y_yxyx) - min(y_yxyx)) > (max(y_xyxy) - min(y_xyxy)) + 40:
-                yxyx_score += 2
+            xyxy_score += sum(4 for i in range(len(y_xyxy) - 1) if y_xyxy[i + 1] > y_xyxy[i] + 10)
+            yxyx_score += sum(4 for i in range(len(y_yxyx) - 1) if y_yxyx[i + 1] > y_yxyx[i] + 10)
+            span_xyxy = max(y_xyxy) - min(y_xyxy)
+            span_yxyx = max(y_yxyx) - min(y_yxyx)
+            if span_xyxy > span_yxyx + 40:
+                xyxy_score += 3
+            elif span_yxyx > span_xyxy + 40:
+                yxyx_score += 3
         use_xyxy = xyxy_score > yxyx_score
 
     for e in parsed_entries:
@@ -1236,7 +1368,7 @@ def parse_llm_json(raw_text: str) -> dict:
     raise HTTPException(status_code=500, detail=f"Model did not return valid JSON. Raw reply: {raw_text.strip()[:250]}")
 
 
-def _parse_stage1_combined(raw_text: str) -> Tuple[str, str, list]:
+def _parse_stage1_combined(raw_text: str, img_size: Optional[Tuple[int, int]] = None) -> Tuple[str, str, list]:
     obj = _try_parse_json_with_key(raw_text, "lines")
     if obj is None:
         return raw_text.strip(), "", []
@@ -1247,7 +1379,7 @@ def _parse_stage1_combined(raw_text: str) -> Tuple[str, str, list]:
             if isinstance(item, dict):
                 ln_id = int(item.get("id") or idx)
                 txt = str(item.get("text") or "").strip()
-                rb = _raw_box_4(item.get("box_2d") or item.get("bbox"))
+                rb = _raw_box_4(item.get("box_2d") or item.get("bbox"), img_size=img_size)
                 parsed_entries.append({
                     "id": ln_id, "text": txt, "_raw_box": rb,
                     "ymin": None, "xmin": None, "ymax": None, "xmax": None,
@@ -1276,11 +1408,14 @@ async def _run_stage15(
     """Run SymPy verifier with 1 automatic self-healing retry if the Python snippet errors."""
     if initial_code:
         out, err = await asyncio.to_thread(run_safe_python_verifier, initial_code)
-        if out or not err:
+        if out and not err:
             return out
+        if not err:
+            return ""
         extra_instruction = (
             f"Your previous Python snippet failed with `{err}`. "
-            f"Fix the syntax/variable bug and verify all step lines cleanly.{(' ' + extra_instruction) if extra_instruction else ''}"
+            f"Fix the bug (ensure subs_dict satisfies Line [1] if using verify_equations) and verify all step lines cleanly."
+            f"{(' ' + extra_instruction) if extra_instruction else ''}"
         )
 
     note = f"\n\n{extra_instruction}" if extra_instruction else ""
@@ -1295,13 +1430,13 @@ async def _run_stage15(
     if not s15_raw:
         return ""
     out, err = await asyncio.to_thread(run_safe_python_verifier, s15_raw)
-    if out or not err or initial_code:
+    if (out and not err) or (not err) or initial_code:
         return out
 
     repair_raw = await _llm_chat(
         client,
         VERIFY_PROMPT,
-        f"Your verification script failed with `{err}`.\nFix it and cover every step line:\n\n{transcription}",
+        f"Your verification script failed with `{err}`.\nFix it and cover every step line cleanly:\n\n{transcription}",
         max_tokens=4096,
         thinking_level="LOW",
         stage_label="NVIDIA NIM Stage 1.5 repair",
@@ -1464,18 +1599,25 @@ def _enforce_confirmed_error(content: str, confirmed_error_id: int, transcriptio
     return json.dumps(parsed) if changed else content
 
 
+def _is_solvable_problem(p: dict) -> bool:
+    if not isinstance(p, dict):
+        return False
+    q = str(p.get("question") or "").strip()
+    ans = str(p.get("expected_answer") or "").strip()
+    if not q or not ans:
+        return False
+    if _RE_UNSOLVABLE_DRILL.search(q) or _RE_NON_ANSWER.match(ans):
+        return False
+    return True
+
+
 def _has_valid_practice_pair(parsed: Optional[dict]) -> bool:
     if not parsed:
         return False
     probs = parsed.get("practice_problems")
     if not isinstance(probs, list) or len(probs) < 2:
         return False
-    for p in probs[:2]:
-        if not isinstance(p, dict):
-            return False
-        if not str(p.get("question") or "").strip() or not str(p.get("expected_answer") or "").strip():
-            return False
-    return True
+    return all(_is_solvable_problem(p) for p in probs[:2])
 
 
 async def _run_stage2(
@@ -1502,14 +1644,15 @@ async def _run_stage2(
             f"The first error is ALREADY CONFIRMED on Line [{confirmed_error_id}]. "
             f"Set has_error=true and error_line_ids=[{confirmed_error_id}]. "
             "Write a crisp 1-2 sentence hidden_explanation comparing that line to the previous valid line, "
-            "verify your 2 practice problem answers in 'practice_scratchpad', and output ONLY valid JSON."
+            "design 2 short COMPUTABLE practice problems (NEVER 'prove'/'show that'), verify both answers in 'practice_scratchpad', and output ONLY valid JSON."
         )
         think_lvl = "LOW"
     else:
         grade_msg = (
             f"Literal line-by-line transcription of the student's work:\n\n{work_text}{verify_block}{lang_note}\n\n"
             "Identify the FIRST line with a mathematical, scientific, or code error "
-            "(never pick a page header or the original given problem statement). Output ONLY the final JSON."
+            "(never pick a page header or the original given problem statement). "
+            "If an error exists, generate 2 short COMPUTABLE practice problems (NEVER 'prove'/'show that'). Output ONLY the final JSON."
         )
         think_lvl = "MEDIUM"
 
@@ -1528,11 +1671,12 @@ async def _run_stage2(
         (confirmed_error_id is not None or bool(parsed.get("has_error"))) and not _has_valid_practice_pair(parsed)
     )
     if needs_retry:
-        print("--> Stage 2 JSON incomplete; retrying once...")
+        print("--> Stage 2 JSON incomplete or unsolvable drill; retrying once...")
         content = await _llm_chat(
             client,
             SYSTEM_PROMPT,
-            grade_msg + "\nEnsure strictly valid JSON with 2 complete practice_problems and non-empty expected_answer.",
+            grade_msg
+            + "\nCRITICAL RETRY: Ensure strictly valid JSON with 2 short, COMPUTABLE practice_problems (NO 'prove' or 'show that' prompts) and concrete non-empty ASCII expected_answer.",
             max_tokens=6144,
             json_mode=True,
             thinking_level="MEDIUM",
@@ -1566,6 +1710,7 @@ async def call_cloud_llm(
     language: str = "en-GB",
 ) -> Tuple[str, str, list]:
     client = _get_http_client()
+    img_size = orig_img.size if orig_img is not None else None
 
     # STAGE 1 + 1.5 COMBINED: Single Vision pass transcribes lines, returns tight box_2d, and writes SymPy script
     raw_s1 = await _llm_chat(
@@ -1579,18 +1724,19 @@ async def call_cloud_llm(
         stage_label="NVIDIA NIM Stage 1+1.5",
         raise_on_error=True,
     )
-    transcription, initial_verify_code, lines = _parse_stage1_combined(raw_s1)
+    transcription, initial_verify_code, lines = _parse_stage1_combined(raw_s1, img_size=img_size)
     complexity = _estimate_complexity(transcription)
     print(f"--> Stage 1 detected {len(lines)} lines (complexity={complexity}):\n", transcription)
 
-    # Execute SymPy verification immediately (with 1 self-healing retry if script errors)
+    # Execute SymPy verification immediately (with automatic self-healing retry if script/subs_dict errors)
     verification_out = await _run_stage15(client, transcription, initial_code=initial_verify_code)
+    used_independent_verifier = not bool(initial_verify_code)
     if verification_out:
         print("--> Stage 1.5 Python verification:\n", verification_out)
     else:
         print("--> Stage 1.5: Skipped (conceptual or non-executable)")
 
-    # STAGE 1.75: Always Zoom-Verify the FIRST SymPy MISMATCH to eliminate handwriting misreads
+    # STAGE 1.75: Always Zoom-Verify the FIRST SymPy MISMATCH AND double-check against script translation bugs
     checked_zoom: Set[int] = set()
     confirmed_bad_id: Optional[int] = None
     while orig_img is not None and lines and verification_out and len(checked_zoom) < 2:
@@ -1601,10 +1747,32 @@ async def call_cloud_llm(
 
         updated, changed = await _zoom_verify_single_line(client, orig_img, lines, transcription, bad_id)
         if not changed:
+            # Guardrail: before trusting a Stage-1 inline script mismatch, run one independent
+            # text-only verification pass so a sloppy Stage-1 translation never causes a false positive.
+            if not used_independent_verifier:
+                used_independent_verifier = True
+                recheck_ver = await _run_stage15(
+                    client,
+                    transcription,
+                    extra_instruction=(
+                        f"Independently re-verify ALL steps 2..N carefully (especially Line [{bad_id}]). "
+                        "If using verify_equations, include key 1 (the given relation) and derive dependent parameters cleanly."
+                    ),
+                )
+                if recheck_ver:
+                    verification_out = recheck_ver
+                    print("--> Independent Stage 1.5 re-check:\n", verification_out)
+                    new_bad = _find_first_mismatch_line(verification_out)
+                    if new_bad is None:
+                        print(f"--> Independent verifier cleared Line [{bad_id}]; continuing.")
+                        break
+                    if new_bad != bad_id:
+                        continue
             print(f"--> Zoom confirmed Line [{bad_id}] error; early-exiting.")
             confirmed_bad_id = bad_id
             break
 
+        used_independent_verifier = True
         new_ver = await _run_stage15(client, updated)
         if new_ver and _line_is_match(new_ver, bad_id):
             transcription, verification_out = updated, new_ver
@@ -1635,7 +1803,7 @@ async def call_cloud_llm(
             r1_ver = await _run_stage15(
                 client,
                 transcription,
-                extra_instruction=f"Cover ALL step lines including {missing_ids} and the final answer.",
+                extra_instruction=f"Cover ALL computational step lines including {missing_ids} and the final answer.",
             )
             if r1_ver:
                 verification_out = r1_ver
@@ -1837,13 +2005,20 @@ def resolve_error_bbox(result: dict, lines: list):
                 picked = [best_ln]
 
     if not picked:
-        # Fallback: pick the last non-header line (or last detected line) so a red line still renders
         non_header = [ln for ln in valid if "(header)" not in (ln.get("text") or "").lower()]
-        picked = [non_header[-1] if non_header else valid[-1]]
+        pool = non_header or valid
+        if isinstance(raw_ids, list):
+            req_nums = [int(n) for item in raw_ids for n in re.findall(r"\d+", str(item))]
+            if req_nums:
+                target_id = req_nums[0]
+                picked = [min(pool, key=lambda ln: abs(ln["id"] - target_id))]
+        if not picked:
+            picked = [pool[-1]]
+
     return [
         max(0, min(p["ymin"] for p in picked) - 4),
         max(0, min(p["xmin"] for p in picked) - 4),
-        min(1000, max(p["ymax"] for p in picked) + 4),
+        min(1000, max(p["ymax"] for p in picked) + 6),
         min(1000, max(p["xmax"] for p in picked) + 4),
     ]
 
@@ -1891,8 +2066,9 @@ def _polish_prose_math_terms(segment: str) -> str:
 def format_readable_math(text: str) -> str:
     if not text:
         return ""
+    cleaned = _RE_LEADING_DELIM.sub(r"\1 ", _RE_WS.sub(" ", text).strip())
     out = []
-    for part in _RE_CODE_SPLIT.split(_RE_WS.sub(" ", text).strip()):
+    for part in _RE_CODE_SPLIT.split(cleaned):
         if part.startswith("`"):
             out.append(part)
             continue
@@ -1909,16 +2085,13 @@ def format_readable_math(text: str) -> str:
     return "".join(out)
 
 
-_RE_UNSOLVABLE_PROVE = re.compile(r"\b(?:prove|show\s+that|verify\s+that)\b", re.IGNORECASE)
-
-
 def _fallback_solvable_drill(subject: str, idx: int) -> dict:
     subj = (subject or "Mathematics").lower()
     if "physics" in subj:
         return (
             {
                 "id": 1,
-                "question": "A particle moves with $v = 3t^2$ m/s. Find acceleration at $t = 2$ s.",
+                "question": "A particle has velocity $v = 3t^2$ m/s. Find acceleration at $t = 2$ s.",
                 "answer_format_hint": "number",
                 "hint": "Differentiate $v(t)$ with respect to $t$, then substitute $t = 2$.",
                 "expected_answer": "12",
@@ -1934,13 +2107,33 @@ def _fallback_solvable_drill(subject: str, idx: int) -> dict:
                 "accepted_answers": ["18 J", "18J"],
             }
         )
+    if "chemistry" in subj:
+        return (
+            {
+                "id": 1,
+                "question": "Find the molar mass of $\\text{H}_2\\text{O}$ in g/mol.",
+                "answer_format_hint": "number",
+                "hint": "Add $2 \\times 1$ for hydrogen and $16$ for oxygen.",
+                "expected_answer": "18",
+                "accepted_answers": ["18 g/mol", "18.015"],
+            }
+            if idx == 0
+            else {
+                "id": 2,
+                "question": "How many moles are in $44$ g of $\\text{CO}_2$ (molar mass $44$ g/mol)?",
+                "answer_format_hint": "number",
+                "hint": "Divide mass by molar mass.",
+                "expected_answer": "1",
+                "accepted_answers": ["1 mol"],
+            }
+        )
     if "computer" in subj:
         return (
             {
                 "id": 1,
                 "question": "What is the output of `x = 3; x += 4 * 2; print(x)`?",
                 "answer_format_hint": "integer",
-                "hint": "Multiply $4 \times 2$ first, then add $3$.",
+                "hint": "Multiply $4 \\times 2$ first, then add $3$.",
                 "expected_answer": "11",
                 "accepted_answers": [],
             }
@@ -1958,7 +2151,7 @@ def _fallback_solvable_drill(subject: str, idx: int) -> dict:
         {
             "id": 1,
             "question": "Differentiate $y = (x^2 + 3)^4$ with respect to $x$.",
-            "answer_format_hint": "expression",
+            "answer_format_hint": "simplified expression",
             "hint": "Apply the power rule first, then multiply by the derivative of $x^2 + 3$.",
             "expected_answer": "8*x*(x^2 + 3)^3",
             "accepted_answers": ["8x(x^2+3)^3", "8x(x^2 + 3)^3"],
@@ -1967,7 +2160,7 @@ def _fallback_solvable_drill(subject: str, idx: int) -> dict:
         else {
             "id": 2,
             "question": "Differentiate $y = (2x - 1)^5$ with respect to $x$.",
-            "answer_format_hint": "expression",
+            "answer_format_hint": "simplified expression",
             "hint": "Bring down $5$, lower the exponent to $4$, and multiply by $2$.",
             "expected_answer": "10*(2x - 1)^4",
             "accepted_answers": ["10(2x-1)^4", "10(2x - 1)^4"],
@@ -1980,20 +2173,15 @@ def _sanitize_practice_problems(raw_problems, subject: str = "Mathematics") -> l
         return [_fallback_solvable_drill(subject, 0), _fallback_solvable_drill(subject, 1)]
     out = []
     for i, p in enumerate(raw_problems[:2]):
-        if not isinstance(p, dict):
-            out.append(_fallback_solvable_drill(subject, i))
-            continue
-        raw_q = str(p.get("question") or "").strip()
-        exp_ans = str(p.get("expected_answer") or "").strip()
-        if not raw_q or not exp_ans or _RE_UNSOLVABLE_PROVE.search(raw_q):
+        if not _is_solvable_problem(p):
             out.append(_fallback_solvable_drill(subject, i))
             continue
         out.append({
             "id": p.get("id", i + 1),
-            "question": format_readable_math(raw_q),
+            "question": format_readable_math(str(p.get("question") or "").strip()),
             "answer_format_hint": format_readable_math(str(p.get("answer_format_hint") or "expression").strip()),
             "hint": format_readable_math(str(p.get("hint") or "Double-check your steps and try again.").strip()),
-            "expected_answer": exp_ans,
+            "expected_answer": str(p.get("expected_answer") or "").strip(),
             "accepted_answers": [str(a).strip() for a in (p.get("accepted_answers") or []) if str(a).strip()],
         })
     while len(out) < 2:
@@ -2109,8 +2297,8 @@ def health_check():
     return {
         "status": "ok",
         "provider": "nvidia-nim",
-        "vision_model": NVIDIA_VISION_MODEL,
-        "text_model": NVIDIA_TEXT_MODEL,
+        "vision_cascade": NVIDIA_VISION_CASCADE,
+        "text_cascade": NVIDIA_TEXT_CASCADE,
         "api_key_configured": bool(NVIDIA_API_KEY or os.getenv("NVIDIA_API_KEY", "").strip()),
         "ram_mode": "render-512mb-vision",
     }
@@ -2172,7 +2360,11 @@ async def check_work(file: UploadFile = File(...), language: str = Form("en-GB")
     result = parse_llm_json(raw_text)
     has_error = bool(result.get("has_error", False))
     error_bbox = resolve_error_bbox(result, lines) if has_error else None
-    practice_problems = _sanitize_practice_problems(result.get("practice_problems"), result.get("subject") or "Mathematics") if has_error else []
+    practice_problems = (
+        _sanitize_practice_problems(result.get("practice_problems"), result.get("subject") or "Mathematics")
+        if has_error
+        else []
+    )
     explanation = result.get("hidden_explanation") or result.get("mistake_explanation") or ""
     error_tag = result.get("error_tag") or ""
     error_line = result.get("error_line_transcription") or ""
@@ -2313,7 +2505,7 @@ async def practice_skill(req: PracticeSkillRequest):
     user_prompt = (
         f"Subject: {skill.get('subject') or 'Mathematics'}\nTopic: {skill.get('topic') or 'General'}\n"
         f"Error pattern to train: {skill['display_name']} (tag: {skill['error_tag']})\n"
-        f"Language: {_lang_directive(req.language)}\nGenerate 2 fresh, short, single-line practice problems and output ONLY valid JSON."
+        f"Language: {_lang_directive(req.language)}\nGenerate 2 fresh, short, single-line COMPUTABLE practice problems and output ONLY valid JSON."
     )
     raw_content = await _llm_chat(
         _get_http_client(), DRILL_PROMPT, user_prompt,
@@ -2321,7 +2513,10 @@ async def practice_skill(req: PracticeSkillRequest):
         stage_label="NVIDIA NIM drill generation", raise_on_error=True,
     )
     parsed = _try_parse_json_with_key(raw_content, "practice_problems")
-    problems = _sanitize_practice_problems(parsed.get("practice_problems") if parsed else [])
+    problems = _sanitize_practice_problems(
+        parsed.get("practice_problems") if parsed else [],
+        skill.get("subject") or "Mathematics",
+    )
     if len(problems) < 2:
         raise HTTPException(status_code=500, detail="Could not generate 2 valid drill problems. Please try again.")
 
