@@ -1837,7 +1837,9 @@ def resolve_error_bbox(result: dict, lines: list):
                 picked = [best_ln]
 
     if not picked:
-        return None
+        # Fallback: pick the last non-header line (or last detected line) so a red line still renders
+        non_header = [ln for ln in valid if "(header)" not in (ln.get("text") or "").lower()]
+        picked = [non_header[-1] if non_header else valid[-1]]
     return [
         max(0, min(p["ymin"] for p in picked) - 4),
         max(0, min(p["xmin"] for p in picked) - 4),
@@ -1907,21 +1909,96 @@ def format_readable_math(text: str) -> str:
     return "".join(out)
 
 
-def _sanitize_practice_problems(raw_problems) -> list:
-    if not isinstance(raw_problems, list):
-        return []
-    return [
+_RE_UNSOLVABLE_PROVE = re.compile(r"\b(?:prove|show\s+that|verify\s+that)\b", re.IGNORECASE)
+
+
+def _fallback_solvable_drill(subject: str, idx: int) -> dict:
+    subj = (subject or "Mathematics").lower()
+    if "physics" in subj:
+        return (
+            {
+                "id": 1,
+                "question": "A particle moves with $v = 3t^2$ m/s. Find acceleration at $t = 2$ s.",
+                "answer_format_hint": "number",
+                "hint": "Differentiate $v(t)$ with respect to $t$, then substitute $t = 2$.",
+                "expected_answer": "12",
+                "accepted_answers": ["12 m/s^2", "12m/s^2"],
+            }
+            if idx == 0
+            else {
+                "id": 2,
+                "question": "Find kinetic energy of a $4$ kg body moving at $3$ m/s.",
+                "answer_format_hint": "number",
+                "hint": "Use $K = \\frac{1}{2}mv^2$.",
+                "expected_answer": "18",
+                "accepted_answers": ["18 J", "18J"],
+            }
+        )
+    if "computer" in subj:
+        return (
+            {
+                "id": 1,
+                "question": "What is the output of `x = 3; x += 4 * 2; print(x)`?",
+                "answer_format_hint": "integer",
+                "hint": "Multiply $4 \times 2$ first, then add $3$.",
+                "expected_answer": "11",
+                "accepted_answers": [],
+            }
+            if idx == 0
+            else {
+                "id": 2,
+                "question": "How many iterations does `for i in range(2, 6):` run?",
+                "answer_format_hint": "integer",
+                "hint": "Count integers from $2$ up to $5$ inclusive.",
+                "expected_answer": "4",
+                "accepted_answers": [],
+            }
+        )
+    return (
         {
-            "id": p.get("id", i + 1),
-            "question": format_readable_math(str(p.get("question") or "").strip()),
-            "answer_format_hint": format_readable_math(str(p.get("answer_format_hint") or "").strip()),
-            "hint": format_readable_math(str(p.get("hint") or "Double-check your steps and try again.").strip()),
-            "expected_answer": str(p.get("expected_answer") or "").strip(),
-            "accepted_answers": [str(a).strip() for a in (p.get("accepted_answers") or []) if str(a).strip()],
+            "id": 1,
+            "question": "Differentiate $y = (x^2 + 3)^4$ with respect to $x$.",
+            "answer_format_hint": "expression",
+            "hint": "Apply the power rule first, then multiply by the derivative of $x^2 + 3$.",
+            "expected_answer": "8*x*(x^2 + 3)^3",
+            "accepted_answers": ["8x(x^2+3)^3", "8x(x^2 + 3)^3"],
         }
-        for i, p in enumerate(raw_problems)
-        if isinstance(p, dict)
-    ]
+        if idx == 0
+        else {
+            "id": 2,
+            "question": "Differentiate $y = (2x - 1)^5$ with respect to $x$.",
+            "answer_format_hint": "expression",
+            "hint": "Bring down $5$, lower the exponent to $4$, and multiply by $2$.",
+            "expected_answer": "10*(2x - 1)^4",
+            "accepted_answers": ["10(2x-1)^4", "10(2x - 1)^4"],
+        }
+    )
+
+
+def _sanitize_practice_problems(raw_problems, subject: str = "Mathematics") -> list:
+    if not isinstance(raw_problems, list):
+        return [_fallback_solvable_drill(subject, 0), _fallback_solvable_drill(subject, 1)]
+    out = []
+    for i, p in enumerate(raw_problems[:2]):
+        if not isinstance(p, dict):
+            out.append(_fallback_solvable_drill(subject, i))
+            continue
+        raw_q = str(p.get("question") or "").strip()
+        exp_ans = str(p.get("expected_answer") or "").strip()
+        if not raw_q or not exp_ans or _RE_UNSOLVABLE_PROVE.search(raw_q):
+            out.append(_fallback_solvable_drill(subject, i))
+            continue
+        out.append({
+            "id": p.get("id", i + 1),
+            "question": format_readable_math(raw_q),
+            "answer_format_hint": format_readable_math(str(p.get("answer_format_hint") or "expression").strip()),
+            "hint": format_readable_math(str(p.get("hint") or "Double-check your steps and try again.").strip()),
+            "expected_answer": exp_ans,
+            "accepted_answers": [str(a).strip() for a in (p.get("accepted_answers") or []) if str(a).strip()],
+        })
+    while len(out) < 2:
+        out.append(_fallback_solvable_drill(subject, len(out)))
+    return out
 
 
 def _token_similarity(a: str, b: str) -> float:
@@ -2095,7 +2172,7 @@ async def check_work(file: UploadFile = File(...), language: str = Form("en-GB")
     result = parse_llm_json(raw_text)
     has_error = bool(result.get("has_error", False))
     error_bbox = resolve_error_bbox(result, lines) if has_error else None
-    practice_problems = _sanitize_practice_problems(result.get("practice_problems")) if has_error else []
+    practice_problems = _sanitize_practice_problems(result.get("practice_problems"), result.get("subject") or "Mathematics") if has_error else []
     explanation = result.get("hidden_explanation") or result.get("mistake_explanation") or ""
     error_tag = result.get("error_tag") or ""
     error_line = result.get("error_line_transcription") or ""
