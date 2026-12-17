@@ -50,13 +50,13 @@ NVIDIA_BASE_URL = os.getenv(
     "NVIDIA_BASE_URL", "https://integrate.api.nvidia.com/v1/chat/completions"
 ).strip()
 NVIDIA_VISION_MODEL = os.getenv(
-    "NVIDIA_VISION_MODEL", "nvidia/nemotron-3.5-super-vl-120b-a12b"
+    "NVIDIA_VISION_MODEL", "qwen/qwen4-35b-a3b"
 ).strip()
 NVIDIA_TEXT_MODEL = os.getenv(
     "NVIDIA_TEXT_MODEL", "nvidia/nemotron-3.5-super-vl-120b-a12b"
 ).strip()
 NVIDIA_VISION_FALLBACK = os.getenv(
-    "NVIDIA_VISION_FALLBACK", "qwen/qwen4-35b-a3b"
+    "NVIDIA_VISION_FALLBACK", "nvidia/nemotron-3.5-super-vl-120b-a12b"
 ).strip()
 NVIDIA_TEXT_FALLBACK = os.getenv(
     "NVIDIA_TEXT_FALLBACK", "nvidia/nemotron-3-ultra-550b-a55b"
@@ -881,6 +881,11 @@ def run_safe_python_verifier(raw_reply: str) -> Tuple[str, str]:
     code = _extract_python_code(raw_reply)
     if not code or code.upper() == "SKIP":
         return "", ""
+    code = re.sub(
+        r"\b(?:sp|sympy)\.(verify_(?:integral|derivative|equiv|equations|values))\b",
+        r"\1",
+        code,
+    )
 
     try:
         tree = ast.parse(code)
@@ -1421,7 +1426,7 @@ async def _run_stage15(
         client,
         VERIFY_PROMPT,
         f"Verify every computational/mathematical line of this student's work:{note}\n\n{transcription}",
-        max_tokens=4096,
+        max_tokens=2048,
         thinking_level="LOW",
         stage_label="NVIDIA NIM Stage 1.5",
     )
@@ -1435,7 +1440,7 @@ async def _run_stage15(
         client,
         VERIFY_PROMPT,
         f"Your verification script failed with `{err}`.\nFix it (match exact [k] line numbers, and derive dependent parameters cleanly if using verify_equations):\n\n{transcription}",
-        max_tokens=4096,
+        max_tokens=2048,
         thinking_level="LOW",
         stage_label="NVIDIA NIM Stage 1.5 repair",
     )
