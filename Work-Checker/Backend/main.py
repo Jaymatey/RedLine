@@ -49,7 +49,7 @@ NVIDIA_VISION_MODEL = os.getenv(
     "NVIDIA_VISION_MODEL", "nvidia/nemotron-3.5-super-vl-120b-a12b"
 ).strip()
 NVIDIA_TEXT_MODEL = os.getenv(
-    "NVIDIA_TEXT_MODEL", "nvidia/nemotron-3.5-lightning-30b-a3b"
+    "NVIDIA_TEXT_MODEL", "nvidia/nemotron-3.5-super-vl-120b-a12b"
 ).strip()
 NVIDIA_ENABLE_THINKING = os.getenv("NVIDIA_ENABLE_THINKING", "false").strip().lower() in (
     "1",
@@ -160,7 +160,7 @@ Already pre-imported (do NOT redefine): sp, math, single-letter Latin/Greek symb
 - Equation chain / solving / proof (LHS = RHS): verify_equations(subs_dict, {2: (lhs2, rhs2), ...})
 - Numeric Physics/Chemistry, definite integrals/limits, combinatorics, CS traces: verify_values({2: (student_val, true_val), ...})
 - Purely conceptual text with nothing to compute: set "verify_code" to "SKIP".
-STRICT CODE RULES: plain integer dict keys (2, 3, ...), literal student expressions (never fix mistakes), Rational(p, q) for fractions, ** for powers, zero comments.
+STRICT CODE RULES: Use ONE single helper call for the entire sheet (for derivatives, ALWAYS call verify_derivative(original_expr, {3: expr3, 4: expr4, ...}, var=x) with EVERY step in one dict—NEVER call verify_equiv comparing a step to itself). Plain integer dict keys, literal student expressions (never fix mistakes), Rational(p, q) for fractions, ** for powers, zero comments.
 
 Output ONLY valid JSON:
 {"lines":[{"id":1,"text":"...","box_2d":[100,120,165,640]}],"verify_code":"..."}"""
@@ -175,6 +175,7 @@ VERIFY_PROMPT = (
     "4. Equation chain (LHS=RHS): verify_equations(subs_dict, {k: (lhs, rhs), ...})\n"
     "5. Numeric/definite/CS traces: verify_values({k: (student_val, true_val), ...})\n"
     "6. Purely conceptual: output ONLY SKIP.\n"
+    "CRITICAL: Use ONE single helper call covering ALL step lines in one dict (e.g. verify_derivative((3*x**2+1)**4, {3: ..., 4: ..., 5: ...}, var=x)). NEVER compare a step to itself with verify_equiv.\n"
     "Output ONLY one fenced Python code block (or SKIP)."
 )
 
@@ -966,19 +967,56 @@ async def _llm_chat(
     return ""
 
 
-def _sanitize_box_2d(raw_box) -> Optional[Tuple[int, int, int, int]]:
+def _raw_box_4(raw_box) -> Optional[Tuple[int, int, int, int]]:
     if not isinstance(raw_box, (list, tuple)) or len(raw_box) < 4:
         return None
     try:
-        vals = [max(0, min(1000, round(float(v)))) for v in raw_box[:4]]
+        floats = [float(v) for v in raw_box[:4]]
     except (TypeError, ValueError):
         return None
-    ymin, xmin, ymax, xmax = vals
-    if ymax <= ymin or xmax <= xmin:
-        return None
-    if (ymax - ymin) < 6 or (xmax - xmin) < 6:
-        return None
-    return ymin, xmin, ymax, xmax
+    scale = 1000.0 if max(floats) <= 1.5 else 1.0
+    vals = [max(0, min(1000, round(v * scale))) for v in floats]
+    return vals[0], vals[1], vals[2], vals[3]
+
+
+def _normalize_line_boxes(parsed_entries: List[dict]) -> List[dict]:
+    valid_raw = []
+    for e in parsed_entries:
+        rb = e.get("_raw_box")
+        if rb is not None:
+            a, b, c, d = rb
+            if c > a and d > b and (c - a) >= 6 and (d - b) >= 6:
+                valid_raw.append((e["id"], a, b, c, d))
+
+    use_xyxy = False
+    if valid_raw:
+        xyxy_score = sum(2 for _, a, b, c, d in valid_raw if (c - a) > (d - b))
+        yxyx_score = sum(2 for _, a, b, c, d in valid_raw if (d - b) > (c - a))
+        if len(valid_raw) >= 2:
+            ordered = sorted(valid_raw, key=lambda t: t[0])
+            y_xyxy = [(b + d) / 2.0 for _, a, b, c, d in ordered]
+            y_yxyx = [(a + c) / 2.0 for _, a, b, c, d in ordered]
+            xyxy_score += sum(3 for i in range(len(y_xyxy) - 1) if y_xyxy[i + 1] > y_xyxy[i] + 10)
+            yxyx_score += sum(3 for i in range(len(y_yxyx) - 1) if y_yxyx[i + 1] > y_yxyx[i] + 10)
+            if (max(y_xyxy) - min(y_xyxy)) > (max(y_yxyx) - min(y_yxyx)) + 40:
+                xyxy_score += 2
+            elif (max(y_yxyx) - min(y_yxyx)) > (max(y_xyxy) - min(y_xyxy)) + 40:
+                yxyx_score += 2
+        use_xyxy = xyxy_score > yxyx_score
+
+    for e in parsed_entries:
+        rb = e.pop("_raw_box", None)
+        if rb is None:
+            continue
+        a, b, c, d = rb
+        if not (c > a and d > b and (c - a) >= 6 and (d - b) >= 6):
+            continue
+        if use_xyxy:
+            xmin, ymin, xmax, ymax = a, b, c, d
+        else:
+            ymin, xmin, ymax, xmax = a, b, c, d
+        e["ymin"], e["xmin"], e["ymax"], e["xmax"] = ymin, xmin, ymax, xmax
+    return parsed_entries
 
 
 def _crop_single_line_images(orig_img: Image.Image, lines: list, line_id: int) -> List[str]:
@@ -1209,11 +1247,11 @@ def _parse_stage1_combined(raw_text: str) -> Tuple[str, str, list]:
             if isinstance(item, dict):
                 ln_id = int(item.get("id") or idx)
                 txt = str(item.get("text") or "").strip()
-                box = _sanitize_box_2d(item.get("box_2d") or item.get("bbox"))
-                entry = {"id": ln_id, "text": txt, "ymin": None, "xmin": None, "ymax": None, "xmax": None}
-                if box is not None:
-                    entry["ymin"], entry["xmin"], entry["ymax"], entry["xmax"] = box
-                parsed_entries.append(entry)
+                rb = _raw_box_4(item.get("box_2d") or item.get("bbox"))
+                parsed_entries.append({
+                    "id": ln_id, "text": txt, "_raw_box": rb,
+                    "ymin": None, "xmin": None, "ymax": None, "xmax": None,
+                })
             else:
                 txt = re.sub(r"^\s*\[\d+\]\s*", "", str(item).strip())
                 parsed_entries.append({"id": idx, "text": txt, "ymin": None, "xmin": None, "ymax": None, "xmax": None})
@@ -1224,6 +1262,7 @@ def _parse_stage1_combined(raw_text: str) -> Tuple[str, str, list]:
                 parsed_entries.append({"id": int(digits), "text": str(v).strip(), "ymin": None, "xmin": None, "ymax": None, "xmax": None})
 
     parsed_entries.sort(key=lambda e: e["id"])
+    _normalize_line_boxes(parsed_entries)
     transcription = "\n".join(f"[{e['id']}] {e['text']}" for e in parsed_entries)
     return transcription, str(obj.get("verify_code") or "").strip(), parsed_entries
 
