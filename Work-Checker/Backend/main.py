@@ -39,28 +39,28 @@ try:
 except ImportError:
     pass
 
+def _env_model(var_name: str, default: str) -> str:
+    val = os.getenv(var_name, "").strip()
+    if not val or any(w in val.lower() for w in ("lightning", "nano", "mini")):
+        return default
+    return val
 
-# ---------------------------------------------------------------------------
-# NVIDIA NIM Configuration (only NVIDIA_API_KEY is required)
-# Vision cascade: Nemotron 3.5 Super VL 120B -> Qwen 4 35B VL
-# Text cascade:   Nemotron 3.5 Super VL 120B -> Nemotron 3 Ultra 550B
-# ---------------------------------------------------------------------------
+
 NVIDIA_API_KEY = os.getenv("NVIDIA_API_KEY", "").strip()
 NVIDIA_BASE_URL = os.getenv(
     "NVIDIA_BASE_URL", "https://integrate.api.nvidia.com/v1/chat/completions"
 ).strip()
-NVIDIA_VISION_MODEL = os.getenv(
-    "NVIDIA_VISION_MODEL", "qwen/qwen4-35b-a3b"
-).strip()
-NVIDIA_TEXT_MODEL = os.getenv(
-    "NVIDIA_TEXT_MODEL", "nvidia/nemotron-3.5-super-vl-120b-a12b"
-).strip()
-NVIDIA_VISION_FALLBACK = os.getenv(
+NVIDIA_VISION_MODEL = _env_model("NVIDIA_VISION_MODEL", "qwen/qwen4-35b-a3b")
+NVIDIA_VISION_FALLBACK = _env_model(
     "NVIDIA_VISION_FALLBACK", "nvidia/nemotron-3.5-super-vl-120b-a12b"
-).strip()
-NVIDIA_TEXT_FALLBACK = os.getenv(
-    "NVIDIA_TEXT_FALLBACK", "nvidia/nemotron-3-ultra-550b-a55b"
-).strip()
+)
+NVIDIA_TEXT_MODEL = _env_model(
+    "NVIDIA_TEXT_MODEL", "nvidia/nemotron-3.5-super-vl-120b-a12b"
+)
+NVIDIA_TEXT_FALLBACK = _env_model("NVIDIA_TEXT_FALLBACK", "qwen/qwen4-35b-a3b")
+NVIDIA_TEXT_FALLBACK_2 = _env_model(
+    "NVIDIA_TEXT_FALLBACK_2", "nvidia/nemotron-3-ultra-550b-a55b"
+)
 NVIDIA_ENABLE_THINKING = os.getenv("NVIDIA_ENABLE_THINKING", "false").strip().lower() in (
     "1",
     "true",
@@ -73,7 +73,7 @@ NVIDIA_VISION_CASCADE = [
 NVIDIA_TEXT_CASCADE = [
     m
     for m in dict.fromkeys(
-        (NVIDIA_TEXT_MODEL, NVIDIA_TEXT_FALLBACK, NVIDIA_VISION_FALLBACK)
+        (NVIDIA_TEXT_MODEL, NVIDIA_TEXT_FALLBACK, NVIDIA_TEXT_FALLBACK_2)
     )
     if m
 ]
@@ -84,7 +84,8 @@ ALLOWED_ORIGINS = [
 
 # Memory & image guardrails tuned for Render Free (512 MB RAM, 0.1 vCPU)
 MAX_UPLOAD_BYTES = 10 * 1024 * 1024
-MAX_FULL_IMAGE_DIM = 1200
+MAX_FULL_IMAGE_DIM = 1400
+MAX_AI_IMAGE_DIM = 1048
 MAX_ZOOM_CROP_WIDTH = 960
 MAX_CACHE_ENTRIES = 6
 MAX_STORED_UPLOADS = 15
@@ -117,8 +118,9 @@ _RESAMPLE_LANCZOS = getattr(Image, "Resampling", Image).LANCZOS
 _RE_FENCED_PY = re.compile(r"\x60{3}(?:python)?\s*\n(.*?)\x60{3}", re.DOTALL | re.IGNORECASE)
 _RE_OPEN_PY = re.compile(r"\x60{3}(?:python)?\s*\n(.*)", re.DOTALL | re.IGNORECASE)
 _RE_PY_START = re.compile(r"^\s*(?:import |from |def |verify_|[a-zA-Z_]\w*\s*=)")
+_RE_SP_HELPER = re.compile(r"\b(?:sp|sympy)\.(verify_(?:integral|derivative|equiv|equations|values))\b")
 _RE_LINE_ID = re.compile(r"^\s*\[(\d+)\]")
-_RE_DEF_WORD = re.compile(r"\b(?:let|given|where|suppose|put|substitute|define|def|if|prove|find|solve)\b", re.IGNORECASE)
+_RE_DEF_WORD = re.compile(r"\b(?:let|given|where|suppose|put|substitute|define|def|if|prove|find|solve|calculate)\b", re.IGNORECASE)
 _RE_HARD_OPS = re.compile(
     r"\\(?:int|iint|sum|prod|lim|frac|dfrac|sqrt|sin|cos|tan|cot|sec|csc|arcsin|arccos|arctan|log|ln|partial|nabla|matrix)\b"
     r"|d/d[a-z]|\b(?:def|for|while|class|return)\b",
@@ -127,7 +129,7 @@ _RE_HARD_OPS = re.compile(
 _RE_LOGIC_RISK = re.compile(
     r"(?:<=|>=|<|>|\\le\b|\\ge\b|\\neq\b|\\pm\b|±|\\sqrt\b|\\int_|\\lim\b|\\sum_|=\s*0\b|\b0\s*=|"
     r"\b(?:solve|roots?|domain|range|inequality|prove|show\s+that|def|for|while|if|elif|else|return|class|true|false|and|or|not|xor)\b|"
-    r"\b\d+(?:\.\d+)?\s*(?:m/s|km/h|m/s\^2|kg|mol|kJ|Pa|Hz|ohm|°C|ms|cm|mm|km|mL|g|L|J|W|N|V|A|K|s)\b)",
+    r"\b\d+(?:\.\d+)?\s*(?:m/s|km/h|m/s\^2|kg|mol|kJ|Pa|Hz|ohm|°C|ms|cm|mm|km|mL|g|L|J|W|N|V|A|K|s|Wb|T)\b)",
     re.IGNORECASE,
 )
 _RE_STATUS_LINE = re.compile(r"Line\s*\[?(?:line\s*)?(\d+)\]?\s*:\s*(MATCH|MISMATCH)\b", re.IGNORECASE)
@@ -174,41 +176,54 @@ _RE_NON_ANSWER = re.compile(r"^(?:proved|proven|qed|q\.e\.d\.|shown|verified|tru
 # ---------------------------------------------------------------------------
 # Universal STEM Prompts (Domain-General, Neuro-Symbolic Grounded)
 # ---------------------------------------------------------------------------
-STAGE1_COMBINED_PROMPT = """You are reading a student's handwritten or typed STEM or Computer Science solution sheet from top to bottom.
-Your ONLY job is accurate verbatim transcription and tight line bounding boxes in ONE JSON response:
+STAGE1_TRANSCRIBE_PROMPT = """You are reading a student's handwritten or typed STEM or Computer Science solution sheet from top to bottom.
+Transcribe every logical problem statement and solution step cleanly in ONE compact JSON response:
 
-- "lines": Segment EVERY distinct horizontal problem/step line in strict top-to-bottom order as sequential integers id = 1, 2, 3, ...
-  * IGNORE blank margins and printed notebook metadata ("Date", "Page", page numbers) completely — do NOT create a "(header)" line.
-  * NEVER skip or hide the question/problem statement! Any top line stating the task (e.g. starting with Q, Q1, Question, Find, Solve, Prove, Differentiate, Integrate, Evaluate, Calculate, Given, If, etc.) MUST be transcribed verbatim as id = 1.
-  * "text": Transcribe each line VERBATIM as plain text/LaTeX (or exact code).
-    - Inspect EVERY glyph with extreme care: stacked fractions, exponents (including powers on parenthesized expressions or fractions), inverse superscripts (^{-1} vs no ^{-1}), primes (', ''), subscripts, radicals, integration/summation bounds, +/- signs, decimal points, chemical subscripts/charges, physical units, and code operators (=, ==, <=, <, indentation).
-    - Calibrate the student's handwriting style across ALL lines (especially the problem statement at line 1 and the boxed/final line) to disambiguate confusable handwritten glyphs (e.g. open-top 4 vs 5/h/9, 2 vs z, x vs alpha, 1 vs 7/l, 0 vs 6, 5 vs s, t vs +, u vs v, n vs h).
-    - NEVER silently auto-correct a student's mistake! If the student omitted ^{-1}, dropped a sign, used the wrong coefficient, mis-balanced a chemical equation, or wrote an off-by-one loop bound, transcribe EXACTLY what is on the page.
-  * "box_2d": Return the tight 2D bounding box [ymin, xmin, ymax, xmax] as integers from 0 to 1000 relative to the full image (top-left is [0, 0], bottom-right is [1000, 1000]) enclosing the FULL horizontal width and vertical height (including full stacked fractions, exponents, and arrows) of ONLY that specific line, so a red underline lands cleanly right beneath it.
+- "lines": List of {"id": 1, "text": "..."} in strict top-to-bottom order (id = 1, 2, 3, ...).
+  * IGNORE blank margins, scratched-out/crossed-out words, and printed notebook metadata ("Date", "Page", page numbers).
+  * MERGE multi-line wrapped prose paragraphs (such as a multi-line word problem at the top) into ONE single entry — the full given question MUST be id = 1.
+  * Keep EVERY distinct mathematical, physics, chemistry, or code step/equation as its own separate entry (id = 2, 3, ...). If one long equation wraps onto a continuation line (e.g. a trailing "× (...)" directly underneath), merge that wrapped continuation into the same equation entry.
+  * Transcribe VERBATIM as clean plain text/LaTeX (or exact code):
+    - Inspect EVERY glyph with extreme care: powers of 10 (e.g. 10^{-2} vs 10^{-3} vs 10^{-4} vs 10^{-6}), exponents, stacked fractions, inverse superscripts (^{-1} vs no ^{-1}), primes, subscripts, radicals, +/- signs, decimal points, physical units, chemical subscripts/charges, and code operators (=, ==, <=, <).
+    - Calibrate the student's handwriting across ALL lines (especially line 1 and the boxed/final answer) to disambiguate lookalike glyphs (open-top 4 vs 5/h/9, 2 vs z, 1 vs 7/l, 0 vs 6, 5 vs s, t vs +, u vs v, n vs h).
+    - NEVER silently auto-correct a student's mistake! Transcribe EXACTLY what the student wrote (wrong exponent, dropped sign, missing ^{-1}, wrong coefficient, wrong unit, or off-by-one loop bound).
 
 Output ONLY valid JSON:
-{"lines":[{"id":1,"text":"...","box_2d":[100,120,165,640]}]}"""
+{"lines":[{"id":1,"text":"..."},{"id":2,"text":"..."}]}"""
+
+LOCATE_LINE_PROMPT = """You are locating ONE specific handwritten or typed line on a STEM solution sheet that has a 0-1000 coordinate ruler grid overlaid on it:
+- BLUE horizontal gridlines and BLUE left/right edge numbers show Y (0 = top edge, 1000 = bottom edge).
+- ORANGE vertical gridlines and ORANGE top/bottom edge numbers show X (0 = left edge, 1000 = right edge).
+
+Locate the EXACT single line matching the Target text (use Previous/Next line context to be 100% certain).
+Read its tight bounding box DIRECTLY off the blue Y ruler and orange X ruler, enclosing the FULL horizontal span (from leftmost symbol or '=' sign to rightmost digit/unit) and FULL vertical height (including stacked fractions, exponents, and superscripts) of ONLY that single target line.
+Do NOT include neighboring lines above or below.
+
+Output ONLY valid JSON:
+{"ymin": 500, "xmin": 150, "ymax": 560, "xmax": 820}"""
 
 VERIFY_PROMPT = (
-    "Write ONE compact Python 3 SymPy verification snippet covering EVERY computational/mathematical step line [2]..[N] "
-    "(plain integer keys, literal student expressions—NEVER fix student mistakes, Rational(p, q) for fractions, ** for powers, zero comments).\n"
-    "Pre-imported (do NOT redefine symbols unnecessarily): sp, math, Latin/Greek symbols (a..z, A..W, alpha..sigma), trig/inverse-trig "
-    "(sin..csc, asin..acsc, arcsin..arccsc), hyperbolic, log/ln/sqrt/exp/pi/E/Rational/Abs/diff/integrate/limit/oo/factorial/binomial, and 5 helpers:\n"
+    "Write ONE compact, executable Python 3 SymPy verification script covering EVERY computational/mathematical step line [2]..[N] "
+    "(plain integer keys matching EXACT [k] line numbers, literal student expressions/numbers—NEVER fix student mistakes, Rational(p, q) for fractions, ** for powers, ZERO comments).\n"
+    "Pre-imported globals (call helpers directly WITHOUT any sp. prefix!): sp, math, Latin/Greek symbols (a..z, A..W, alpha..sigma), "
+    "trig/inverse-trig (sin..csc, asin..acsc, arcsin..arccsc), hyperbolic, log/ln/sqrt/exp/pi/E/Rational/Abs/diff/integrate/limit/oo/factorial/binomial, and 5 helpers:\n"
     "1. Indefinite integral (NEVER integrate manually; let SymPy differentiate): verify_integral(integrand, {k: ('integral'|'result', expr), ...}, var=x)\n"
     "2. Explicit derivative (single function y = f(x)): verify_derivative(original_expr, {k: expr, ...}, var=x)\n"
-    "   - Pass the RHS expression of each line verbatim; use sp.diff(...) when the student writes an unevaluated d(...)/dx.\n"
-    "3. Simplification / identity / symbolic derivation: verify_equiv(target_expr, {k: expr, ...})\n"
+    "   - Pass RHS expression verbatim; use diff(...) when the student writes an unevaluated d(...)/dx.\n"
+    "3. Symbolic simplification / identity / symbolic Physics derivation: verify_equiv(target_expr, {k: expr, ...})\n"
     "4. Equation chain / solving / substitution proof / implicit relation (LHS=RHS): verify_equations(subs_dict, {1: (given_lhs, given_rhs), k: (lhs_k, rhs_k), ...})\n"
     "   - ALWAYS include key 1 (the given relation) so subs_dict is validated first.\n"
     "   - subs_dict MUST satisfy the given relation and all substitutions: choose real free-variable values in the valid domain and COMPUTE every dependent variable/parameter from them; NEVER guess arbitrary values for constrained parameters.\n"
-    "   - If ONE line contains multiple chained equations (e.g. A = B => C = D), pass a list of pairs: k: [(lhs1, rhs1), (lhs2, rhs2)].\n"
-    "   - Translate inverse functions literally (e.g. cot^{-1}(a) -> acot(a), whereas cot(a) -> cot(a) — NEVER fix a missing ^{-1}).\n"
-    "5. Numeric Physics/Chemistry, definite integrals/limits, combinatorics, probability, CS traces: verify_values({k: (student_val, true_val), ...})\n"
-    "6. Purely conceptual text with nothing computable: output ONLY SKIP.\n"
+    "   - If ONE line has multiple chained equations (A = B => C = D), pass a list of pairs: k: [(lhs1, rhs1), (lhs2, rhs2)].\n"
+    "   - Translate inverse functions literally (cot^{-1}(a) -> acot(a), whereas cot(a) -> cot(a)).\n"
+    "5. Numeric Physics/Chemistry (kinematics, circuits, magnetism, thermodynamics, stoichiometry, pH, molarity), definite integrals/limits, combinatorics, probability, and CS execution traces:\n"
+    "   verify_values({k: (student_numeric_val, true_numeric_val), ...})\n"
+    "   - ALWAYS use verify_values (with pure Python floats/numbers, NOT strings!) for numeric Physics/Chemistry substitutions and computed values. Standard textbook approximations (like pi=3.14) automatically pass within 1.5% tolerance; real arithmetic or power-of-10 exponent errors are caught immediately.\n"
+    "6. Purely conceptual prose with nothing computable: output ONLY SKIP.\n"
     "CRITICAL RULES:\n"
-    "- Every dictionary key k MUST match the EXACT [k] line number from the transcription above (NEVER renumber or shift keys).\n"
-    "- Skip prose-only connective lines (e.g. 'differentiating both sides w.r.t. x') — simply omit their key from the dict.\n"
-    "- Use ONE single helper call covering ALL computational step lines through the final line N in one dict. NEVER compare a step to itself.\n"
+    "- Every dict key k MUST match the EXACT [k] line number above (NEVER renumber or shift keys).\n"
+    "- Skip prose-only connective lines (e.g. 'differentiating both sides', 'rate of change equals:') — omit their key.\n"
+    "- Output EXECUTABLE code only (NEVER comment out the verify_* call!). Use ONE helper call covering ALL computational lines through N.\n"
     "Output ONLY one fenced Python code block (or SKIP)."
 )
 
@@ -216,7 +231,7 @@ ZOOM_LINE_PROMPT = (
     "You are performing a careful, independent transcription of ONE zoomed-in line from a student's handwritten or typed STEM/CS work.\n"
     "If two images are provided, Image 1 is the LEFT half and Image 2 is the RIGHT half of the same line with overlap (do not duplicate overlapped symbols).\n"
     "Read the actual ink strokes directly from the cropped image(s)—do NOT guess from memory. "
-    "Pay special attention to visually confusable handwritten glyphs (such as open-top 4 vs 5/h/9, 2 vs z, 1 vs 7/l, 0 vs 6, minus vs equals, exponents, inverse superscripts ^{-1}, primes, fractions, radicals, units, and code operators). "
+    "Pay special attention to visually confusable handwritten glyphs (such as powers of 10 like 10^{-2} vs 10^{-3} vs 10^{-4}, open-top 4 vs 5/h/9, 2 vs z, 1 vs 7/l, 0 vs 6, minus vs equals, exponents, inverse superscripts ^{-1}, primes, fractions, radicals, units, and code operators). "
     "Use the surrounding notation context ONLY to calibrate the student's handwriting style and symbol names—NEVER fix a genuine mathematical, scientific, or coding error.\n"
     "Output ONLY the single verbatim transcribed line (no line number prefix, no commentary, no $$ wrapper)."
 )
@@ -227,11 +242,12 @@ CORE GRADING RULES (ZERO FALSE POSITIVES):
 1. AUTHORITATIVE SYMPY VERIFIER: Treat MATCH and MISMATCH results in the SymPy log as 100% mathematically authoritative ground truth.
    - NEVER dispute or override a confirmed MISMATCH.
    - NEVER flag a line marked MATCH as a computational error unless there is a concrete non-symbolic flaw (lost/extraneous roots, division by zero, reversed inequality sign, wrong physical units/dimensions, wrong chemical balancing/charges, or a real code edge-case bug).
-   - ALWAYS identify the FIRST erroneous step line (never headers, never the given problem statement [1], and never a downstream consequence of an earlier error).
-2. HANDWRITING & NOTATION GUARDRAILS:
-   - Never flag an isolated visually ambiguous glyph swap as a student mistake if surrounding lines use the original symbol consistently.
-   - Never penalize valid alternative methods, skipped trivial arithmetic steps, equivalent algebraic/trig forms, or omitted constant "+ C" in intermediate lines if the final step is valid.
-   - Never flag a prose-only transition sentence (e.g. "Differentiating both sides w.r.t. x") unless it states a false mathematical claim.
+   - ALWAYS identify the FIRST erroneous step line (never the given problem statement [1], and never a downstream consequence of an earlier error).
+2. HANDWRITING & TEXTBOOK CONVENTIONS (NEVER FALSE-FLAG):
+   - NEVER flag standard textbook constant approximations such as $\\pi \\approx 3.14$ or $22/7$, $g \\approx 9.8$ or $10\\text{ m/s}^2$, $e \\approx 2.718$, $R \\approx 8.31$, or normal 2-3 significant-figure rounding (within ~1.5% of the exact value).
+   - Never flag an isolated visually ambiguous glyph swap if surrounding lines use the original symbol consistently.
+   - Never penalize valid alternative methods, skipped trivial arithmetic steps, equivalent algebraic/trig forms, or omitted "+ C" in intermediate steps if the final step is valid.
+   - Never flag prose-only transition sentences unless they state a false claim.
 3. NO-ERROR CASE:
    - Set has_error=false ONLY if EVERY step line up to and including the final answer is valid.
    - When has_error=false, set error_line_transcription=null, error_line_ids=[], error_tag=null, error_display_name=null, hidden_explanation=null, practice_scratchpad="", practice_problems=[].
@@ -239,28 +255,28 @@ CORE GRADING RULES (ZERO FALSE POSITIVES):
    - Put the plain integer line number(s) of the FIRST erroneous step in error_line_ids and copy that line verbatim into error_line_transcription.
    - subject MUST be one of: "Mathematics", "Physics", "Chemistry", "Biology", "Computer Science".
    - topic = concise specific subtopic; error_tag = reusable snake_case tag; error_display_name = clear 2-5 word title.
-   - hidden_explanation: crisp, crystal-clear 1-2 sentences comparing the erroneous line directly against the previous valid line and showing the exact right transformation.
+   - hidden_explanation: crisp, crystal-clear 1-2 sentences comparing the erroneous line directly against the previous valid line and showing the exact right value or transformation.
 5. SOCRATIC PRACTICE DRILLS (STRICT SOLVABILITY):
    - Generate EXACTLY TWO short, single-line, COMPUTABLE practice problems (under 14 words each, NO newlines) testing the EXACT same concept/rule with DIFFERENT numbers or expressions.
-   - NEVER write "Prove...", "Show that...", "Verify that...", or open-ended essay questions! Every question MUST ask for a concrete, typeable answer (e.g. "Differentiate...", "Evaluate...", "Solve for $x$...", "Find...", "Simplify...", "Compute...", "What is the output of...").
-   - Solve BOTH problems completely from scratch inside practice_scratchpad FIRST, checking every sign and coefficient, so expected_answer and accepted_answers are 100% verified.
+   - NEVER write "Prove...", "Show that...", "Verify that...", or open-ended essay questions! Every question MUST ask for a concrete, typeable answer.
+   - Solve BOTH problems completely from scratch inside practice_scratchpad FIRST, checking every sign, exponent, and coefficient, so expected_answer and accepted_answers are 100% verified.
    - NO-SPOILER RULE: Neither the questions nor the hints may reveal what went wrong on the student's uploaded sheet. Keep each hint under 18 words, nudging only the next step for THAT practice problem.
-   - CLEAN FORMATTING: Wrap math in single $...$ (NEVER $$...$$). Escape all backslashes properly in JSON. Never put a semicolon or colon right after the action verb (write "Differentiate $y = ...$", NOT "Differentiate; $y = ...$"). Use standard LaTeX ($\\sin^{-1}$, $\\cot^{-1}$) in prose, NEVER raw computer names like arcsin/arccot. Pick clean exact answers (integers, simplified fractions, decimals, clean algebra, or standard angles). Use PLAIN ASCII ONLY in expected_answer and accepted_answers. Keep answer_format_hint generic (e.g. "simplified expression", "integer", "fraction", "number with unit").
+   - CLEAN FORMATTING: Wrap math in single $...$ (NEVER $$...$$). Escape all backslashes properly in JSON. Never put a semicolon or colon right after the action verb (write "Differentiate $y = ...$", NOT "Differentiate; $y = ...$"). Use standard LaTeX ($\\sin^{-1}$, $\\cot^{-1}$) in prose, NEVER raw computer names like arcsin/arccot. Pick clean exact answers (integers, simplified fractions, decimals, scientific notation like 1.2e-3, or clean algebra). Use PLAIN ASCII ONLY in expected_answer and accepted_answers (NEVER unicode × or superscripts like 10^{-3} inside expected_answer — write "1.256e-3 T" or "0.001256 T"). Keep answer_format_hint generic.
 
 JSON SCHEMA:
 {"has_error":bool,"error_line_transcription":str|null,"error_line_ids":[int],"subject":str,"topic":str,"error_tag":str|null,"error_display_name":str|null,"hidden_explanation":str|null,"practice_scratchpad":str,"practice_problems":[{"id":1,"question":str,"answer_format_hint":str,"hint":str,"expected_answer":str,"accepted_answers":[str]},{"id":2,"question":str,"answer_format_hint":str,"hint":str,"expected_answer":str,"accepted_answers":[str]}]}"""
 
 DRILL_PROMPT = """You are a precise STEM and Computer Science tutor. Generate EXACTLY TWO fresh, concise, single-line, COMPUTABLE practice problems (under 14 words each, NO newlines; hint under 18 words) specifically training the given weak skill.
 NEVER write "Prove...", "Show that...", or open-ended questions—each problem MUST have a concrete, typeable answer.
-Solve and verify both answers step-by-step in practice_scratchpad first. Wrap math in single $...$ (NEVER $$...$$) with clean LaTeX ($\\sin^{-1}$, $\\cot^{-1}$, never raw arcsin/arccot). Write clean phrasing like "Differentiate $y = ...$" (no semicolon after the verb). Plain ASCII ONLY in expected_answer and accepted_answers. Generic answer_format_hint only.
+Solve and verify both answers step-by-step in practice_scratchpad first. Wrap math in single $...$ (NEVER $$...$$) with clean LaTeX ($\\sin^{-1}$, $\\cot^{-1}$, never raw arcsin/arccot). Write clean phrasing like "Differentiate $y = ...$" (no semicolon after the verb). Plain ASCII ONLY in expected_answer and accepted_answers (use e-notation like 1.2e-4 for small/large numbers, never unicode ×). Generic answer_format_hint only.
 Output ONLY valid JSON:
 {"practice_scratchpad":str,"practice_problems":[{"id":1,"question":str,"answer_format_hint":str,"hint":str,"expected_answer":str,"accepted_answers":[str]},{"id":2,"question":str,"answer_format_hint":str,"hint":str,"expected_answer":str,"accepted_answers":[str]}]}"""
 
-VISUAL_RECHECK_PROMPT = """Second-pass visual & logical audit (first pass found NO errors). Compare the numbered image directly against transcription [1]..[N].
+VISUAL_RECHECK_PROMPT = """Second-pass visual & logical audit (first pass found NO errors). Compare the image directly against transcription [1]..[N].
 Check strictly for:
-(1) Silent OCR auto-correction of a real student mistake (wrong sign, wrong coefficient, missing exponent or inverse ^{-1}, wrong denominator/numerator, wrong chemical subscript/coefficient, wrong code operator, or wrong final answer).
+(1) Silent OCR auto-correction of a real student mistake (wrong power of 10, wrong sign, wrong coefficient, missing exponent or inverse ^{-1}, wrong denominator/numerator, wrong chemical subscript/coefficient, wrong code operator, or wrong final answer).
 (2) Any concrete non-symbolic flaw (lost/extraneous roots, division by zero, flipped inequality, wrong units/dimensions, wrong integration/summation limits, or code edge-case bug).
-Ignore harmless handwriting ambiguity, equivalent notation, or stylistic differences. Never flag headers or given line [1].
+Ignore standard textbook approximations (e.g. pi = 3.14, g = 9.8 or 10), harmless handwriting ambiguity, or equivalent notation. Never flag given line [1].
 Output ONLY valid JSON:
 {"confirmed_clean":bool,"subject":"Mathematics"|"Physics"|"Chemistry"|"Biology"|"Computer Science","topic":str,"ocr_autocorrected_line_id":int|null,"logical_error_line_id":int|null,"reason":str|null}"""
 
@@ -270,7 +286,7 @@ LOGIC_RECHECK_PROMPT = """Adversarial logical & domain audit (first pass found N
 - Missing inverse function notation (e.g. writing f(a) instead of f^{-1}(a)) or constant-of-integration / boundary-condition errors
 - Physical unit/dimensional inconsistency, vector direction/sign convention errors, unbalanced chemical equations or wrong charge conservation
 - Computer science off-by-one bounds, mutation/aliasing, integer vs float division, or base-case bugs
-Do NOT dispute SymPy MATCH lines unless there is a concrete domain, root, sign, unit, or logic flaw. Never flag line [1].
+Ignore standard textbook constant approximations (pi = 3.14, g = 9.8/10). Do NOT dispute SymPy MATCH lines unless there is a concrete domain, root, sign, unit, or logic flaw. Never flag line [1].
 Output ONLY valid JSON:
 {"confirmed_clean":bool,"subject":"Mathematics"|"Physics"|"Chemistry"|"Biology"|"Computer Science","topic":str,"error_line_id":int|null,"reason":str|null}"""
 
@@ -373,7 +389,7 @@ def _same_expr(e1, e2):
             return False
         for pt in pts:
             v1, v2 = _eval_real(e1, pt), _eval_real(e2, pt)
-            if abs(v1 - v2) > max(1e-3, 1e-3 * abs(v2)):
+            if abs(v1 - v2) > max(1e-5, 1e-3 * abs(v2)):
                 return False
         return True
     except Exception:
@@ -399,14 +415,14 @@ def verify_integral(integrand, steps, var=x):
                 last_pt = pt
                 last_exp = _eval_real(target, pt)
                 last_got = _eval_real(check_expr, pt)
-                if abs(last_got - last_exp) > max(1e-3, 1e-3 * abs(last_exp)):
+                if abs(last_got - last_exp) > max(1e-5, 1e-3 * abs(last_exp)):
                     ok = False
                     break
             if ok:
                 print(f"Line [{k_id}]: MATCH (got={last_got:.4f}, expected={last_exp:.4f})")
                 prev_k, prev_expr = k_id, expr
             else:
-                ratio = f", ratio={last_got / last_exp:.4f}x" if abs(last_exp) > 1e-6 else ""
+                ratio = f", ratio={last_got / last_exp:.4f}x" if abs(last_exp) > 1e-9 else ""
                 print(f"Line [{k_id}]: MISMATCH (at {_fmt_pts(last_pt)}: got={last_got:.4f}, expected={last_exp:.4f}{ratio})")
                 if prev_expr is not None:
                     print(f"  -> Previous valid Line [{prev_k}] simplified: {_pretty_expr(prev_expr)}")
@@ -446,14 +462,14 @@ def verify_equiv(target_expr, steps, var=None):
                 last_pt = pt
                 last_exp = _eval_real(target, pt)
                 last_got = _eval_real(expr, pt)
-                if abs(last_got - last_exp) > max(1e-3, 1e-3 * abs(last_exp)):
+                if abs(last_got - last_exp) > max(1e-5, 1e-3 * abs(last_exp)):
                     ok = False
                     break
             if ok:
                 print(f"Line [{k_id}]: MATCH (got={last_got:.4f}, expected={last_exp:.4f})")
                 prev_k, prev_expr = k_id, expr
             else:
-                ratio = f", ratio={last_got / last_exp:.4f}x" if abs(last_exp) > 1e-6 else ""
+                ratio = f", ratio={last_got / last_exp:.4f}x" if abs(last_exp) > 1e-9 else ""
                 print(f"Line [{k_id}]: MISMATCH (at {_fmt_pts(last_pt)}: got={last_got:.4f}, expected={last_exp:.4f}{ratio})")
                 print(f"  -> Previous valid Line [{prev_k}] simplified: {_pretty_expr(prev_expr)}")
                 print(f"  -> Erroneous Line [{k_id}] simplified: {_pretty_expr(expr)}")
@@ -465,19 +481,19 @@ def _check_eq_pairs(pairs, subs_dict):
     for lhs, rhs in pairs:
         last_l = _eval_real(sp.sympify(lhs), subs_dict)
         last_r = _eval_real(sp.sympify(rhs), subs_dict)
-        if abs(last_l - last_r) > max(1e-3, 1e-3 * max(abs(last_l), abs(last_r))):
+        scale = max(abs(last_l), abs(last_r))
+        tol = (0.005 * scale) if scale > 0 else 1e-9
+        if abs(last_l - last_r) > tol:
             return False, (lhs, rhs), last_l, last_r
     return True, None, last_l, last_r
 
 def verify_equations(subs_dict, steps, given=None):
-    # Validate subs_dict against the given relation first so arbitrary test values
-    # for constrained parameters trigger automatic repair instead of false mismatches.
     if given is not None:
         g_pairs = given if isinstance(given, list) else [given]
         ok_g, _, gl, gr = _check_eq_pairs(g_pairs, subs_dict)
         if not ok_g:
             raise ValueError(
-                f"Invalid subs_dict: does not satisfy given relation ({gl:.4f} != {gr:.4f}); "
+                f"Invalid subs_dict: does not satisfy given relation ({gl:.4g} != {gr:.4g}); "
                 "compute dependent parameters from free variables."
             )
 
@@ -490,15 +506,15 @@ def verify_equations(subs_dict, steps, given=None):
             if _line_num(k_id) == 1:
                 if not ok:
                     raise ValueError(
-                        f"Invalid subs_dict: does not satisfy Line [1] given relation ({last_l:.4f} != {last_r:.4f}); "
+                        f"Invalid subs_dict: does not satisfy Line [1] given relation ({last_l:.4g} != {last_r:.4g}); "
                         "compute dependent parameters from free variables."
                     )
-                print(f"Line [1]: MATCH (given relation verified: lhs={last_l:.4f}, rhs={last_r:.4f})")
+                print(f"Line [1]: MATCH (given relation verified: lhs={last_l:.4g}, rhs={last_r:.4g})")
                 continue
             if ok:
-                print(f"Line [{k_id}]: MATCH (lhs={last_l:.4f}, rhs={last_r:.4f})")
+                print(f"Line [{k_id}]: MATCH (lhs={last_l:.4g}, rhs={last_r:.4g})")
             else:
-                print(f"Line [{k_id}]: MISMATCH (lhs={last_l:.4f}, rhs={last_r:.4f})")
+                print(f"Line [{k_id}]: MISMATCH (lhs={last_l:.4g}, rhs={last_r:.4g})")
                 if bad_pair is not None:
                     print(f"  -> Failed equation on Line [{k_id}]: {bad_pair[0]} != {bad_pair[1]}")
         except ValueError as ve:
@@ -508,15 +524,35 @@ def verify_equations(subs_dict, steps, given=None):
         except Exception as e:
             print(f"Line [{k_id}]: SKIP ({e})")
 
+def _to_real_float(val):
+    if isinstance(val, bool):
+        return None
+    if isinstance(val, (int, float)):
+        return float(val) if math.isfinite(float(val)) else None
+    if isinstance(val, sp.Basic) and not val.free_symbols:
+        c = complex(val.evalf())
+        if abs(c.imag) < 1e-6 and math.isfinite(c.real):
+            return c.real
+    return None
+
 def verify_values(steps):
     for k_id in sorted(steps, key=_line_num):
         got, exp_val = steps[k_id]
         try:
-            if isinstance(got, (int, float)) and isinstance(exp_val, (int, float)) and not isinstance(got, bool):
-                ok = abs(float(got) - float(exp_val)) <= max(1e-3, 1e-3 * abs(exp_val))
+            g_num, e_num = _to_real_float(got), _to_real_float(exp_val)
+            if g_num is not None and e_num is not None:
+                # Pure relative tolerance (1.5%) works accurately at ANY scale (1e-34 to 1e+24),
+                # accepting standard textbook rounding (e.g. pi=3.14) while catching 10x exponent errors.
+                tol = (0.015 * abs(e_num)) if e_num != 0.0 else 1e-9
+                ok = abs(g_num - e_num) <= tol
+                if ok:
+                    print(f"Line [{k_id}]: MATCH (got={g_num:.6g}, expected={e_num:.6g})")
+                else:
+                    ratio = f", ratio={g_num / e_num:.4g}x" if abs(e_num) > 1e-30 else ""
+                    print(f"Line [{k_id}]: MISMATCH (got={g_num:.6g}, expected={e_num:.6g}{ratio})")
             else:
                 ok = got == exp_val
-            print(f"Line [{k_id}]: {'MATCH' if ok else 'MISMATCH'} (got={got}, expected={exp_val})")
+                print(f"Line [{k_id}]: {'MATCH' if ok else 'MISMATCH'} (got={got}, expected={exp_val})")
         except Exception as e:
             print(f"Line [{k_id}]: SKIP ({e})")
 '''
@@ -550,11 +586,11 @@ _W_RE_LATEX_FUNC = re.compile(r"\\(ln|log|sqrt|sin|cos|tan|cot|sec|csc|exp|arcsi
 _W_RE_INV_TRIG_PAREN = re.compile(r"\b(sin|cos|tan|cot|sec|csc)\s*\^\s*\(?-1\)?\s*\(", re.IGNORECASE)
 _W_RE_INV_TRIG_ARG = re.compile(r"\b(sin|cos|tan|cot|sec|csc)\s*\^\s*\(?-1\)?\s+([a-zA-Z0-9_.]+)", re.IGNORECASE)
 _W_RE_ABS_BARS = re.compile(r"\|([^|]+)\|")
-_W_RE_NUM_UNIT = re.compile(r"^\s*([+-]?\d+(?:\.\d+)?(?:/\d+(?:\.\d+)?)?)\s*([a-zA-Z°/%^0-9·\-\s]*)\s*$")
+_W_RE_SCI_NUM = re.compile(r"^\s*([+-]?\d+(?:\.\d+)?(?:[eE][+-]?\d+|(?:\s*[*×x]\s*10\^\{?[+-]?\d+\}?))?(?:/\d+(?:\.\d+)?)?)\s*([a-zA-Z°/%^0-9·\-\s]*)\s*$")
 
 def _w_clean_math(expr_str):
     s = _W_RE_TRAILING_C.sub("", expr_str.strip()).translate(_W_CHAR_MAP)
-    s = s.replace("$", "").replace("\\left", "").replace("\\right", "").replace("\\cdot", "*")
+    s = s.replace("$", "").replace("\\left", "").replace("\\right", "").replace("\\cdot", "*").replace("{", "(").replace("}", ")")
     s = _W_RE_LATEX_FRAC.sub(r"((\1)/(\2))", s)
     s = _W_RE_LATEX_FUNC.sub(r"\1", s)
     s = _W_RE_INV_TRIG_PAREN.sub(lambda m: f"a{m.group(1)}(", s)
@@ -562,12 +598,16 @@ def _w_clean_math(expr_str):
     return _W_RE_ABS_BARS.sub(r"Abs(\1)", s).strip()
 
 def _w_numeric_unit_match(user_ans, expected_ans):
-    mu, me = _W_RE_NUM_UNIT.match(user_ans), _W_RE_NUM_UNIT.match(expected_ans)
+    mu, me = _W_RE_SCI_NUM.match(user_ans), _W_RE_SCI_NUM.match(expected_ans)
     if not (mu and me) or _W_RE_WS.sub("", mu.group(2).lower()) != _W_RE_WS.sub("", me.group(2).lower()):
         return False
     try:
-        u_val, e_val = float(sp.sympify(mu.group(1)).evalf()), float(sp.sympify(me.group(1)).evalf())
-        return abs(u_val - e_val) <= max(1e-3, 1e-3 * abs(e_val))
+        u_str = _w_clean_math(mu.group(1)).replace("^", "**")
+        e_str = _w_clean_math(me.group(1)).replace("^", "**")
+        u_val = float(sp.sympify(u_str).evalf())
+        e_val = float(sp.sympify(e_str).evalf())
+        tol = (0.015 * abs(e_val)) if e_val != 0.0 else 1e-9
+        return abs(u_val - e_val) <= tol
     except Exception:
         return False
 
@@ -585,7 +625,8 @@ def _w_grade_equiv(user_ans, expected_ans):
         if u_expr.is_number and e_expr.is_number:
             u_num, e_num = complex(u_expr.evalf()), complex(e_expr.evalf())
             if abs(u_num.imag) < 1e-4 and abs(e_num.imag) < 1e-4:
-                return abs(u_num.real - e_num.real) <= max(0.015, 0.015 * abs(e_num.real))
+                tol = (0.015 * abs(e_num.real)) if e_num.real != 0.0 else 1e-9
+                return abs(u_num.real - e_num.real) <= tol
         syms = sorted(u_expr.free_symbols | e_expr.free_symbols, key=lambda s: s.name)
         if 1 <= len(syms) <= 4:
             checked = 0
@@ -600,7 +641,8 @@ def _w_grade_equiv(user_ans, expected_ans):
                     uv, ev = complex(u_expr.subs(subs_map).evalf()), complex(e_expr.subs(subs_map).evalf())
                     if abs(uv.imag) > 1e-4 or abs(ev.imag) > 1e-4:
                         continue
-                    if abs(uv.real - ev.real) > max(1e-3, 1e-3 * abs(ev.real)):
+                    tol = (0.005 * abs(ev.real)) if ev.real != 0.0 else 1e-9
+                    if abs(uv.real - ev.real) > tol:
                         return False
                     checked += 1
                     if checked == 2:
@@ -623,6 +665,11 @@ for _raw in sys.stdin:
     try:
         _req = json.loads(_raw)
     except Exception:
+        continue
+
+    if _req.get("mode") == "ping":
+        _REAL_OUT.write(json.dumps({"ok": True}) + "\n")
+        _REAL_OUT.flush()
         continue
 
     if _req.get("mode") == "grade":
@@ -671,9 +718,9 @@ BANNED_VERIFY_NAMES = {
 
 
 class _SympyWorker:
-    """Single lazily-spawned, sandboxed SymPy subprocess shared by verifier and answer grader.
-    Stays warm between calls (recycled every SYMPY_WORKER_MAX_CALLS calls) so Render Free's
-    0.1 vCPU never pays a 15s cold import penalty on every sheet check.
+    """Single pre-warmed, sandboxed SymPy subprocess shared by verifier and answer grader.
+    Pre-warms in a background thread during startup so the first user check takes ~0.03s
+    instead of waiting 12-15s for `import sympy` on Render Free's 0.1 vCPU.
     """
 
     def __init__(self) -> None:
@@ -710,6 +757,17 @@ class _SympyWorker:
         with self._lock:
             self._kill_locked()
 
+    def warm_async(self) -> None:
+        def _bg():
+            try:
+                with self._lock:
+                    self._exchange_locked({"mode": "ping"}, timeout=8.0)
+                print("--> SymPy worker pre-warmed and ready.")
+            except Exception as e:
+                print("--> SymPy pre-warm note:", e)
+
+        threading.Thread(target=_bg, daemon=True).start()
+
     def _exchange_locked(self, payload: dict, timeout: float) -> Optional[dict]:
         cold_start = self._proc is None or self._proc.poll() is not None
         if cold_start:
@@ -729,7 +787,8 @@ class _SympyWorker:
             if not line:
                 self._kill_locked()
                 return None
-            self._calls += 1
+            if payload.get("mode") != "ping":
+                self._calls += 1
             resp = json.loads(line)
             if self._calls >= SYMPY_WORKER_MAX_CALLS:
                 self._kill_locked()
@@ -769,7 +828,7 @@ _sympy_worker = _SympyWorker()
 _http_client: Optional[httpx.AsyncClient] = None
 _TABLE_COLS: Dict[str, Set[str]] = {}
 _MODEL_COOLDOWN_UNTIL: Dict[str, float] = {}
-_ANALYSIS_CACHE: "OrderedDict[Tuple[str, str], Tuple[list, str, str]]" = OrderedDict()
+_ANALYSIS_CACHE: "OrderedDict[Tuple[str, str], Tuple[Optional[list], str, str]]" = OrderedDict()
 _CHECK_LOCK = asyncio.Semaphore(1)
 
 
@@ -780,7 +839,7 @@ def _cache_get(key: Tuple[str, str]):
     return val
 
 
-def _cache_put(key: Tuple[str, str], val: Tuple[list, str, str]) -> None:
+def _cache_put(key: Tuple[str, str], val: Tuple[Optional[list], str, str]) -> None:
     _ANALYSIS_CACHE[key] = val
     _ANALYSIS_CACHE.move_to_end(key)
     while len(_ANALYSIS_CACHE) > MAX_CACHE_ENTRIES:
@@ -812,6 +871,7 @@ async def lifespan(_app: FastAPI):
     timeout = httpx.Timeout(connect=10.0, read=95.0, write=30.0, pool=10.0)
     limits = httpx.Limits(max_keepalive_connections=8, max_connections=16)
     _http_client = httpx.AsyncClient(timeout=timeout, limits=limits)
+    _sympy_worker.warm_async()
     try:
         yield
     finally:
@@ -881,14 +941,12 @@ def run_safe_python_verifier(raw_reply: str) -> Tuple[str, str]:
     code = _extract_python_code(raw_reply)
     if not code or code.upper() == "SKIP":
         return "", ""
-    code = re.sub(
-        r"\b(?:sp|sympy)\.(verify_(?:integral|derivative|equiv|equations|values))\b",
-        r"\1",
-        code,
-    )
+    code = _RE_SP_HELPER.sub(r"\1", code)
 
     try:
         tree = ast.parse(code)
+        if not tree.body:
+            return "", "SyntaxError: script contained only comments with no executable verify_* call"
         for node in ast.walk(tree):
             if isinstance(node, ast.Import):
                 for alias in node.names:
@@ -981,14 +1039,14 @@ async def _llm_chat(
         payload: dict = {
             "model": model_name,
             "messages": messages,
-            "max_tokens": max(max_tokens, 8192) if enable_thinking else max_tokens,
+            "max_tokens": max(max_tokens, 4096) if enable_thinking else max_tokens,
             "temperature": 0.6 if enable_thinking else 0.15,
             "stream": False,
         }
         _apply_model_thinking_params(payload, model_name, enable_thinking)
 
         has_fallback_left = m_idx < len(models_to_try) - 1
-        req_timeout = 45.0 if has_fallback_left else 85.0
+        req_timeout = (28.0 if enable_thinking else 18.0) if has_fallback_left else 75.0
 
         for attempt in range(2):
             try:
@@ -1023,7 +1081,7 @@ async def _llm_chat(
                 last_status = 502
                 last_text = f"Empty content (finish_reason={choice.get('finish_reason')})"
                 if attempt == 0:
-                    payload["max_tokens"] = max(8192, int(payload.get("max_tokens", 4096)))
+                    payload["max_tokens"] = max(4096, int(payload.get("max_tokens", 2048)))
                     payload.pop("reasoning_effort", None)
                     payload["chat_template_kwargs"] = {"enable_thinking": False}
                     continue
@@ -1049,7 +1107,7 @@ async def _llm_chat(
 
             if resp.status_code == 404:
                 _MODEL_COOLDOWN_UNTIL[model_name] = time.monotonic() + 600.0
-                print(f"--> {stage_label} ({model_name}) HTTP 404 (endpoint not enabled for account); cooling down 10m...")
+                print(f"--> {stage_label} ({model_name}) HTTP 404; cooling down 10m...")
                 break
 
             if resp.status_code == 429:
@@ -1081,107 +1139,132 @@ async def _llm_chat(
     return ""
 
 
-def _raw_box_4(raw_box, img_size: Optional[Tuple[int, int]] = None) -> Optional[Tuple[int, int, int, int]]:
-    if not isinstance(raw_box, (list, tuple)) or len(raw_box) < 4:
+# ---------------------------------------------------------------------------
+# Precision Ruler-Grid Line Localization (eliminates VLM spatial drift forever)
+# ---------------------------------------------------------------------------
+def _make_ruler_overlay_b64(orig_img: Image.Image) -> str:
+    """Overlay crisp 0..1000 blue Y-ruler and orange X-ruler ticks directly on a copy
+    of the image (1:1 coordinates, ~30 ms, ~120 KB JPEG) so the VLM reads exact
+    [ymin, xmin, ymax, xmax] off the ruler instead of guessing.
+    """
+    base = orig_img.copy()
+    if max(base.size) > MAX_AI_IMAGE_DIM:
+        base.thumbnail((MAX_AI_IMAGE_DIM, MAX_AI_IMAGE_DIM), _RESAMPLE_LANCZOS)
+    w, h = base.size
+    rgba = base.convert("RGBA")
+    overlay = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(overlay)
+    try:
+        font = ImageFont.load_default(size=max(13, round(min(w, h) * 0.017)))
+    except TypeError:
+        font = ImageFont.load_default()
+
+    for y_val in range(50, 1000, 50):
+        py = round(y_val * h / 1000)
+        is_major = y_val % 100 == 0
+        draw.line([(0, py), (w, py)], fill=(0, 120, 255, 65 if is_major else 35), width=1)
+        lbl = str(y_val)
+        tb = draw.textbbox((0, 0), lbl, font=font)
+        tw, th = tb[2] - tb[0], tb[3] - tb[1]
+        draw.rectangle([2, max(0, py - th // 2 - 1), tw + 6, min(h, py + th // 2 + 2)], fill=(255, 255, 255, 215))
+        draw.text((4, max(0, py - th // 2 - 1)), lbl, fill=(0, 80, 200, 255), font=font)
+        if is_major:
+            rx = w - tw - 6
+            draw.rectangle([rx - 2, max(0, py - th // 2 - 1), w - 2, min(h, py + th // 2 + 2)], fill=(255, 255, 255, 215))
+            draw.text((rx, max(0, py - th // 2 - 1)), lbl, fill=(0, 80, 200, 255), font=font)
+
+    for x_val in range(100, 1000, 100):
+        px = round(x_val * w / 1000)
+        draw.line([(px, 0), (px, h)], fill=(220, 60, 0, 40), width=1)
+        lbl = str(x_val)
+        tb = draw.textbbox((0, 0), lbl, font=font)
+        tw, th = tb[2] - tb[0], tb[3] - tb[1]
+        draw.rectangle([max(0, px - tw // 2 - 2), 2, min(w, px + tw // 2 + 2), th + 5], fill=(255, 255, 255, 215))
+        draw.text((max(0, px - tw // 2), 2), lbl, fill=(190, 40, 0, 255), font=font)
+
+    out = Image.alpha_composite(rgba, overlay).convert("RGB")
+    buf = io.BytesIO()
+    out.save(buf, format="JPEG", quality=82)
+    b64 = base64.b64encode(buf.getvalue()).decode("utf-8")
+    base.close()
+    rgba.close()
+    overlay.close()
+    out.close()
+    return b64
+
+
+def _parse_located_bbox(raw_text: str) -> Optional[List[int]]:
+    obj = _try_parse_json_with_key(raw_text, "ymin")
+    if obj is None:
         return None
     try:
-        floats = [float(v) for v in raw_box[:4]]
-    except (TypeError, ValueError):
+        vals = [float(obj[k]) for k in ("ymin", "xmin", "ymax", "xmax")]
+    except (KeyError, TypeError, ValueError):
         return None
-    mx = max(floats)
-    if mx <= 1.5:
-        vals = [max(0, min(1000, round(v * 1000.0))) for v in floats]
-    elif mx > 1005 and img_size and img_size[0] > 0 and img_size[1] > 0:
-        w, h = img_size
-        vals = [
-            max(0, min(1000, round(floats[0] * 1000.0 / w))),
-            max(0, min(1000, round(floats[1] * 1000.0 / h))),
-            max(0, min(1000, round(floats[2] * 1000.0 / w))),
-            max(0, min(1000, round(floats[3] * 1000.0 / h))),
-        ]
-    else:
-        vals = [max(0, min(1000, round(v))) for v in floats]
-    return vals[0], vals[1], vals[2], vals[3]
+    scale = 1000.0 if max(vals) <= 1.5 else 1.0
+    ymin, xmin, ymax, xmax = [max(0, min(1000, round(v * scale))) for v in vals]
+    if ymax <= ymin or xmax <= xmin:
+        return None
+    if (ymax - ymin) < 10 or (ymax - ymin) > 320 or (xmax - xmin) < 25:
+        return None
+    return [
+        max(0, ymin - 4),
+        max(0, xmin - 4),
+        min(1000, ymax + 6),
+        min(1000, xmax + 4),
+    ]
 
 
-def _normalize_line_boxes(parsed_entries: List[dict]) -> List[dict]:
-    """Convert raw 4-tuples to canonical (ymin, xmin, ymax, xmax) in 0..1000.
-    Auto-detects [xmin, ymin, xmax, ymax] vs [ymin, xmin, ymax, xmax] across all
-    lines using vertical monotonicity, vertical center spread, and aspect ratios.
-    """
-    valid_raw = []
-    for e in parsed_entries:
-        rb = e.get("_raw_box")
-        if rb is not None:
-            a, b, c, d = rb
-            if c > a and d > b and (c - a) >= 6 and (d - b) >= 6:
-                if "(header)" in (e.get("text") or "").lower() and max(c - a, d - b) > 400:
-                    continue
-                valid_raw.append((e["id"], a, b, c, d))
+async def _locate_line_bbox(
+    client: httpx.AsyncClient,
+    ruler_b64: str,
+    transcription: str,
+    target_id: int,
+    target_text_override: str = "",
+) -> Optional[List[int]]:
+    target_text = (target_text_override or _get_transcription_line(transcription, target_id)).strip()
+    if not target_text or not ruler_b64:
+        return None
+    prev_text = _get_transcription_line(transcription, target_id - 1) if target_id > 1 else ""
+    next_text = _get_transcription_line(transcription, target_id + 1)
 
-    use_xyxy = False
-    if valid_raw:
-        xyxy_score = sum(2 for _, a, b, c, d in valid_raw if (c - a) > (d - b))
-        yxyx_score = sum(2 for _, a, b, c, d in valid_raw if (d - b) > (c - a))
-        if len(valid_raw) >= 2:
-            ordered = sorted(valid_raw, key=lambda t: t[0])
-            y_xyxy = [(b + d) / 2.0 for _, a, b, c, d in ordered]
-            y_yxyx = [(a + c) / 2.0 for _, a, b, c, d in ordered]
-            xyxy_score += sum(4 for i in range(len(y_xyxy) - 1) if y_xyxy[i + 1] > y_xyxy[i] + 10)
-            yxyx_score += sum(4 for i in range(len(y_yxyx) - 1) if y_yxyx[i + 1] > y_yxyx[i] + 10)
-            span_xyxy = max(y_xyxy) - min(y_xyxy)
-            span_yxyx = max(y_yxyx) - min(y_yxyx)
-            if span_xyxy > span_yxyx + 40:
-                xyxy_score += 3
-            elif span_yxyx > span_xyxy + 40:
-                yxyx_score += 3
-        use_xyxy = xyxy_score > yxyx_score
+    ctx_parts = []
+    if prev_text:
+        ctx_parts.append(f"Previous line: {prev_text}")
+    ctx_parts.append(f"TARGET LINE TO LOCATE: {target_text}")
+    if next_text:
+        ctx_parts.append(f"Next line: {next_text}")
 
-    for e in parsed_entries:
-        rb = e.pop("_raw_box", None)
-        if rb is None:
-            continue
-        a, b, c, d = rb
-        if not (c > a and d > b and (c - a) >= 6 and (d - b) >= 6):
-            continue
-        if use_xyxy:
-            xmin, ymin, xmax, ymax = a, b, c, d
-        else:
-            ymin, xmin, ymax, xmax = a, b, c, d
-        if "(header)" in (e.get("text") or "").lower() and (ymax - ymin) > 400:
-            continue
-        e["ymin"], e["xmin"], e["ymax"], e["xmax"] = ymin, xmin, ymax, xmax
-    return parsed_entries
+    raw = await _llm_chat(
+        client,
+        LOCATE_LINE_PROMPT,
+        "\n".join(ctx_parts) + "\nRead the tight [ymin, xmin, ymax, xmax] directly off the blue Y ruler and orange X ruler. Output ONLY JSON.",
+        images=[ruler_b64],
+        max_tokens=256,
+        json_mode=True,
+        thinking_level="LOW",
+        stage_label=f"NVIDIA NIM Locate [{target_id}]",
+    )
+    bbox = _parse_located_bbox(raw)
+    print(f"--> Ruler-located Line [{target_id}]: {bbox}")
+    return bbox
 
 
-def _crop_single_line_images(orig_img: Image.Image, lines: list, line_id: int) -> List[str]:
-    valid_lines = [ln for ln in lines if ln.get("ymin") is not None]
-    idx = next((i for i, ln in enumerate(valid_lines) if ln["id"] == line_id), None)
-    if idx is None:
-        return []
-    target = valid_lines[idx]
+def _crop_bbox_images(orig_img: Image.Image, bbox: List[int]) -> List[str]:
     w, h = orig_img.size
-    y1, y2 = round(target["ymin"] * h / 1000), round(target["ymax"] * h / 1000)
-    x1, x2 = round(target["xmin"] * w / 1000), round(target["xmax"] * w / 1000)
+    ymin, xmin, ymax, xmax = bbox
+    y1, y2 = round(ymin * h / 1000), round(ymax * h / 1000)
+    x1, x2 = round(xmin * w / 1000), round(xmax * w / 1000)
 
-    pad_y = max(24, round((y2 - y1) * 0.42))
-    top_limit = 0
-    if idx > 0:
-        prev_y2 = round(valid_lines[idx - 1]["ymax"] * h / 1000)
-        top_limit = max(0, (prev_y2 + y1) // 2 - 8) if prev_y2 < y1 else max(0, y1 - 10)
-    bot_limit = h
-    if idx + 1 < len(valid_lines):
-        next_y1 = round(valid_lines[idx + 1]["ymin"] * h / 1000)
-        bot_limit = min(h, (y2 + next_y1) // 2 + 8) if next_y1 > y2 else min(h, y2 + 10)
-
-    pad_x = max(34, round(w * 0.045))
-    crop = orig_img.crop((max(0, x1 - pad_x), max(top_limit, y1 - pad_y), min(w, x2 + pad_x), min(bot_limit, y2 + pad_y)))
+    pad_y = max(18, round((y2 - y1) * 0.30))
+    pad_x = max(28, round(w * 0.04))
+    crop = orig_img.crop((max(0, x1 - pad_x), max(0, y1 - pad_y), min(w, x2 + pad_x), min(h, y2 + pad_y)))
     crop = ImageOps.autocontrast(crop, cutoff=1)
     crop = ImageEnhance.Sharpness(crop).enhance(1.4)
 
     cw, ch = crop.size
-    if ch < 160:
-        scale = min(2.4, 165 / max(1, ch))
+    if ch < 150:
+        scale = min(2.4, 155 / max(1, ch))
         crop = crop.resize((round(cw * scale), round(ch * scale)), _RESAMPLE_LANCZOS)
         cw, ch = crop.size
 
@@ -1199,7 +1282,7 @@ def _crop_single_line_images(orig_img: Image.Image, lines: list, line_id: int) -
                 _RESAMPLE_LANCZOS,
             )
         buf = io.BytesIO()
-        part.save(buf, format="JPEG", quality=88)
+        part.save(buf, format="JPEG", quality=86)
         out.append(base64.b64encode(buf.getvalue()).decode("utf-8"))
         part.close()
     crop.close()
@@ -1371,10 +1454,10 @@ def parse_llm_json(raw_text: str) -> dict:
     raise HTTPException(status_code=500, detail=f"Model did not return valid JSON. Raw reply: {raw_text.strip()[:250]}")
 
 
-def _parse_stage1_combined(raw_text: str, img_size: Optional[Tuple[int, int]] = None) -> Tuple[str, str, list]:
+def _parse_stage1_lines(raw_text: str) -> Tuple[str, list]:
     obj = _try_parse_json_with_key(raw_text, "lines")
     if obj is None:
-        return raw_text.strip(), "", []
+        return raw_text.strip(), []
     raw_lines = obj.get("lines")
     parsed_entries: List[dict] = []
     if isinstance(raw_lines, list):
@@ -1382,50 +1465,37 @@ def _parse_stage1_combined(raw_text: str, img_size: Optional[Tuple[int, int]] = 
             if isinstance(item, dict):
                 ln_id = int(item.get("id") or idx)
                 txt = str(item.get("text") or "").strip()
-                rb = _raw_box_4(item.get("box_2d") or item.get("bbox"), img_size=img_size)
-                parsed_entries.append({
-                    "id": ln_id, "text": txt, "_raw_box": rb,
-                    "ymin": None, "xmin": None, "ymax": None, "xmax": None,
-                })
+                if txt and "(header)" not in txt.lower():
+                    parsed_entries.append({"id": ln_id, "text": txt})
             else:
                 txt = re.sub(r"^\s*\[\d+\]\s*", "", str(item).strip())
-                parsed_entries.append({"id": idx, "text": txt, "ymin": None, "xmin": None, "ymax": None, "xmax": None})
+                if txt and "(header)" not in txt.lower():
+                    parsed_entries.append({"id": idx, "text": txt})
     elif isinstance(raw_lines, dict):
         for k, v in raw_lines.items():
             digits = "".join(ch for ch in str(k) if ch.isdigit())
-            if digits:
-                parsed_entries.append({"id": int(digits), "text": str(v).strip(), "ymin": None, "xmin": None, "ymax": None, "xmax": None})
+            txt = str(v).strip()
+            if digits and txt and "(header)" not in txt.lower():
+                parsed_entries.append({"id": int(digits), "text": txt})
 
     parsed_entries.sort(key=lambda e: e["id"])
-    _normalize_line_boxes(parsed_entries)
+    for new_id, e in enumerate(parsed_entries, 1):
+        e["id"] = new_id
     transcription = "\n".join(f"[{e['id']}] {e['text']}" for e in parsed_entries)
-    return transcription, str(obj.get("verify_code") or "").strip(), parsed_entries
+    return transcription, parsed_entries
 
 
 async def _run_stage15(
     client: httpx.AsyncClient,
     transcription: str,
     extra_instruction: str = "",
-    initial_code: str = "",
 ) -> str:
     """Run SymPy verifier with 1 automatic self-healing retry if the Python snippet errors."""
-    if initial_code:
-        out, err = await asyncio.to_thread(run_safe_python_verifier, initial_code)
-        if out and not err:
-            return out
-        if not err or "TimeoutError" in err:
-            return out
-        extra_instruction = (
-            f"Your previous Python snippet failed with `{err}`. "
-            f"Fix the bug (ensure subs_dict satisfies Line [1] if using verify_equations, and match exact [k] keys) and verify all step lines cleanly."
-            f"{(' ' + extra_instruction) if extra_instruction else ''}"
-        )
-
     note = f"\n\n{extra_instruction}" if extra_instruction else ""
     s15_raw = await _llm_chat(
         client,
         VERIFY_PROMPT,
-        f"Verify every computational/mathematical line of this student's work:{note}\n\n{transcription}",
+        f"Verify every computational/mathematical step line of this student's work:{note}\n\n{transcription}",
         max_tokens=2048,
         thinking_level="LOW",
         stage_label="NVIDIA NIM Stage 1.5",
@@ -1433,13 +1503,13 @@ async def _run_stage15(
     if not s15_raw:
         return ""
     out, err = await asyncio.to_thread(run_safe_python_verifier, s15_raw)
-    if (out and not err) or (not err) or "TimeoutError" in err or initial_code:
+    if (out and not err) or (not err) or "TimeoutError" in err:
         return out
 
     repair_raw = await _llm_chat(
         client,
         VERIFY_PROMPT,
-        f"Your verification script failed with `{err}`.\nFix it (match exact [k] line numbers, and derive dependent parameters cleanly if using verify_equations):\n\n{transcription}",
+        f"Your previous verification script failed with `{err}`.\nFix it (executable code only, NO comments, exact [k] keys, use verify_values with pure numbers for numeric Physics/Chemistry, and derive dependent parameters if using verify_equations):\n\n{transcription}",
         max_tokens=2048,
         thinking_level="LOW",
         stage_label="NVIDIA NIM Stage 1.5 repair",
@@ -1453,14 +1523,14 @@ async def _run_stage15(
 async def _zoom_verify_single_line(
     client: httpx.AsyncClient,
     orig_img: Optional[Image.Image],
-    lines: Optional[list],
+    bbox: Optional[List[int]],
     transcription: str,
     target_id: int,
 ) -> Tuple[str, bool]:
-    if orig_img is None or not lines:
+    if orig_img is None or not bbox:
         return transcription, False
     old_line = _get_transcription_line(transcription, target_id)
-    crop_b64_list = await asyncio.to_thread(_crop_single_line_images, orig_img, lines, target_id)
+    crop_b64_list = await asyncio.to_thread(_crop_bbox_images, orig_img, bbox)
     if not crop_b64_list:
         return transcription, False
 
@@ -1470,12 +1540,11 @@ async def _zoom_verify_single_line(
         if len(crop_b64_list) == 2
         else ""
     )
-    # Blind re-read (omit old_line) with thinking enabled to prevent VLM anchoring bias on its own OCR error
     zoom_user_msg = (
         f"{split_note}Surrounding sheet context (for variable/symbol names only): "
         f"{_build_notation_context(transcription, target_id)}\n"
         "Transcribe ONLY the single line shown in the zoomed image(s) verbatim from the actual ink strokes. "
-        "Inspect handwritten digits, exponents, signs, fractions, inverses ^{-1}, and operators closely. "
+        "Inspect handwritten digits, powers of 10, exponents, signs, fractions, inverses ^{-1}, and units closely. "
         "Output ONLY the single line."
     )
     zoomed_line = await _llm_chat(
@@ -1483,7 +1552,7 @@ async def _zoom_verify_single_line(
         ZOOM_LINE_PROMPT,
         zoom_user_msg,
         images=crop_b64_list,
-        max_tokens=4096,
+        max_tokens=2048,
         thinking_level="HIGH",
         stage_label="NVIDIA NIM Zoom",
     )
@@ -1501,24 +1570,9 @@ async def _zoom_verify_single_line(
     return updated, True
 
 
-def _render_recheck_b64(orig_img: Optional[Image.Image], lines: list, fallback_b64: str) -> str:
-    valid = [ln for ln in lines if ln.get("ymin") is not None]
-    if orig_img is None or not valid:
-        return fallback_b64
-    tagged = draw_numbered_boxes(orig_img, valid)
-    try:
-        if max(tagged.size) > MAX_FULL_IMAGE_DIM:
-            tagged.thumbnail((MAX_FULL_IMAGE_DIM, MAX_FULL_IMAGE_DIM), _RESAMPLE_LANCZOS)
-        buf = io.BytesIO()
-        tagged.save(buf, format="JPEG", quality=85)
-        return base64.b64encode(buf.getvalue()).decode("utf-8")
-    finally:
-        tagged.close()
-
-
 async def _run_visual_recheck(
     client: httpx.AsyncClient,
-    recheck_b64_image: str,
+    b64_image: str,
     transcription: str,
     verification_out: str,
 ) -> Optional[dict]:
@@ -1527,8 +1581,8 @@ async def _run_visual_recheck(
         client,
         VISUAL_RECHECK_PROMPT,
         f"First pass found NO errors. Audit image vs transcription:\n\n{transcription}{ver_note}\n\nOutput ONLY JSON.",
-        images=[recheck_b64_image],
-        max_tokens=2048,
+        images=[b64_image],
+        max_tokens=1024,
         json_mode=True,
         thinking_level="LOW",
         stage_label="NVIDIA NIM Recheck R2a",
@@ -1548,7 +1602,7 @@ async def _run_logic_recheck(
         client,
         LOGIC_RECHECK_PROMPT,
         f"First pass found NO errors. Check every step for domain, root, sign, unit, or logic flaws:\n\n{transcription}{ver_note}\n\nOutput ONLY JSON.",
-        max_tokens=4096,
+        max_tokens=2048,
         json_mode=True,
         thinking_level="MEDIUM",
         stage_label="NVIDIA NIM Recheck R2b",
@@ -1655,8 +1709,8 @@ async def _run_stage2(
     else:
         grade_msg = (
             f"Literal line-by-line transcription of the student's work:\n\n{work_text}{verify_block}{lang_note}\n\n"
-            "Identify the FIRST line with a mathematical, scientific, or code error "
-            "(never pick a page header or the original given problem statement). "
+            "Identify the FIRST line with a genuine mathematical, scientific, or code error "
+            "(NEVER pick the given problem statement [1], and NEVER flag standard textbook approximations like pi=3.14 or g=9.8/10). "
             "If an error exists, generate 2 short COMPUTABLE practice problems (NEVER 'prove'/'show that'). Output ONLY the final JSON."
         )
         think_lvl = "MEDIUM"
@@ -1665,7 +1719,7 @@ async def _run_stage2(
         client,
         SYSTEM_PROMPT,
         grade_msg,
-        max_tokens=6144,
+        max_tokens=3072,
         json_mode=True,
         thinking_level=think_lvl,
         stage_label="NVIDIA NIM Stage 2",
@@ -1681,8 +1735,8 @@ async def _run_stage2(
             client,
             SYSTEM_PROMPT,
             grade_msg
-            + "\nCRITICAL RETRY: Ensure strictly valid JSON with 2 short, COMPUTABLE practice_problems (NO 'prove' or 'show that' prompts) and concrete non-empty ASCII expected_answer.",
-            max_tokens=6144,
+            + "\nCRITICAL RETRY: Ensure strictly valid JSON with 2 short, COMPUTABLE practice_problems (NO 'prove' or 'show that' prompts) and concrete non-empty plain-ASCII expected_answer.",
+            max_tokens=3072,
             json_mode=True,
             thinking_level="MEDIUM",
             stage_label="NVIDIA NIM Stage 2 retry",
@@ -1713,34 +1767,52 @@ async def call_cloud_llm(
     raw_b64_image: str,
     orig_img: Optional[Image.Image] = None,
     language: str = "en-GB",
-) -> Tuple[str, str, list]:
+) -> Tuple[str, str, Optional[List[int]]]:
     client = _get_http_client()
-    img_size = orig_img.size if orig_img is not None else None
+    ruler_b64_cache: Dict[str, str] = {}
+    located_boxes: Dict[int, Optional[List[int]]] = {}
 
-    # STAGE 1: Focused Vision pass with thinking enabled -> verbatim lines + tight box_2d
+    async def _get_ruler_b64() -> str:
+        if orig_img is None:
+            return ""
+        if "b64" not in ruler_b64_cache:
+            ruler_b64_cache["b64"] = await asyncio.to_thread(_make_ruler_overlay_b64, orig_img)
+        return ruler_b64_cache["b64"]
+
+    async def _locate_cached(line_id: int, text_override: str = "") -> Optional[List[int]]:
+        if line_id in located_boxes and not text_override:
+            return located_boxes[line_id]
+        rb64 = await _get_ruler_b64()
+        if not rb64:
+            return None
+        bbox = await _locate_line_bbox(client, rb64, transcription, line_id, text_override)
+        located_boxes[line_id] = bbox
+        return bbox
+
+    # STAGE 1: Focused Vision pass -> verbatim logical lines only (50% fewer tokens, faster & sharper OCR)
     raw_s1 = await _llm_chat(
         client,
-        STAGE1_COMBINED_PROMPT,
-        "Segment every problem and step line top-to-bottom (id=1, 2, ...) with tight [ymin, xmin, ymax, xmax] box_2d (0-1000) and transcribe verbatim. Never hide the question line as a header.",
+        STAGE1_TRANSCRIBE_PROMPT,
+        "Transcribe the complete problem statement as id=1 and every distinct mathematical, scientific, or code step top-to-bottom verbatim.",
         images=[raw_b64_image],
-        max_tokens=8192,
+        max_tokens=4096,
         json_mode=True,
         thinking_level="HIGH",
         stage_label="NVIDIA NIM Stage 1",
         raise_on_error=True,
     )
-    transcription, initial_verify_code, lines = _parse_stage1_combined(raw_s1, img_size=img_size)
+    transcription, lines = _parse_stage1_lines(raw_s1)
     complexity = _estimate_complexity(transcription)
-    print(f"--> Stage 1 detected {len(lines)} lines (complexity={complexity}):\n", transcription)
+    print(f"--> Stage 1 detected {len(lines)} logical lines (complexity={complexity}):\n", transcription)
 
     # STAGE 1.5: Dedicated SymPy verification on the finalized [1]..[N] transcription
-    verification_out = await _run_stage15(client, transcription, initial_code=initial_verify_code)
+    verification_out = await _run_stage15(client, transcription)
     if verification_out:
         print("--> Stage 1.5 Python verification:\n", verification_out)
     else:
         print("--> Stage 1.5: Skipped (conceptual or non-executable)")
 
-    # STAGE 1.75: Blind, thinking-enabled Zoom-Verify on the FIRST SymPy MISMATCH to eliminate OCR false positives
+    # STAGE 1.75: Ruler-locate + blind Zoom-Verify on the FIRST SymPy MISMATCH
     checked_zoom: Set[int] = set()
     checked_line1_zoom = False
     confirmed_bad_id: Optional[int] = None
@@ -1750,13 +1822,13 @@ async def call_cloud_llm(
             break
         checked_zoom.add(bad_id)
 
-        updated, changed = await _zoom_verify_single_line(client, orig_img, lines, transcription, bad_id)
+        bad_bbox = await _locate_cached(bad_id)
+        updated, changed = await _zoom_verify_single_line(client, orig_img, bad_bbox, transcription, bad_id)
         if not changed:
-            # If the very first step (Line [2]) mismatches Line [1], zoom-verify Line [1] once
-            # to ensure a misread problem statement isn't causing every subsequent step to mismatch.
             if bad_id == 2 and not checked_line1_zoom:
                 checked_line1_zoom = True
-                upd1, chg1 = await _zoom_verify_single_line(client, orig_img, lines, transcription, 1)
+                bbox1 = await _locate_cached(1)
+                upd1, chg1 = await _zoom_verify_single_line(client, orig_img, bbox1, transcription, 1)
                 if chg1:
                     ver1 = await _run_stage15(client, upd1)
                     if ver1:
@@ -1787,12 +1859,24 @@ async def call_cloud_llm(
         if remaining_bad is not None and (remaining_bad in checked_zoom or orig_img is None or not lines):
             confirmed_bad_id = remaining_bad
 
-    # EARLY EXIT: Error proven by SymPy + blind Zoom-Verify -> Stage 2 JSON
+    async def _finish_confirmed_error(err_id: int, reason: str = "") -> Tuple[str, str, Optional[List[int]]]:
+        if err_id in located_boxes and located_boxes[err_id] is not None:
+            content = await _run_stage2(
+                client, transcription, verification_out, confirmed_error_id=err_id, recheck_reason=reason, language=language
+            )
+            final_bbox = located_boxes[err_id]
+        else:
+            content, final_bbox = await asyncio.gather(
+                _run_stage2(
+                    client, transcription, verification_out, confirmed_error_id=err_id, recheck_reason=reason, language=language
+                ),
+                _locate_cached(err_id),
+            )
+        return content, (_filter_verification_for_error(verification_out, err_id) or verification_out), final_bbox
+
+    # EARLY EXIT: Error proven by SymPy + ruler-guided blind Zoom-Verify
     if confirmed_bad_id is not None:
-        content = await _run_stage2(
-            client, transcription, verification_out, confirmed_error_id=confirmed_bad_id, language=language
-        )
-        return content, (_filter_verification_for_error(verification_out, confirmed_bad_id) or verification_out), lines
+        return await _finish_confirmed_error(confirmed_bad_id)
 
     # RECHECK R1: Cover any missing/skipped step lines before declaring clean
     if verification_out and not _all_step_lines_matched(transcription, verification_out):
@@ -1807,30 +1891,27 @@ async def call_cloud_llm(
                 verification_out = r1_ver
                 r1_bad = _find_first_mismatch_line(verification_out)
                 if r1_bad is not None:
-                    updated, changed = await _zoom_verify_single_line(client, orig_img, lines, transcription, r1_bad)
+                    r1_bbox = await _locate_cached(r1_bad)
+                    updated, changed = await _zoom_verify_single_line(client, orig_img, r1_bbox, transcription, r1_bad)
                     if changed:
                         r1_re = await _run_stage15(client, updated)
                         if r1_re:
                             transcription, verification_out = updated, r1_re
                     final_bad = _find_first_mismatch_line(verification_out)
                     if final_bad is not None:
-                        content = await _run_stage2(
-                            client, transcription, verification_out, confirmed_error_id=final_bad, language=language
-                        )
-                        return content, (_filter_verification_for_error(verification_out, final_bad) or verification_out), lines
+                        return await _finish_confirmed_error(final_bad)
 
     # PARALLEL ZERO-ERROR RECHECK (R2a Visual + R2b Adversarial Logic concurrently)
-    async def _confirm_zero_error(default_subject: str = "General", default_topic: str = "General") -> Tuple[str, str, list]:
+    async def _confirm_zero_error(default_subject: str = "General", default_topic: str = "General") -> Tuple[str, str, Optional[List[int]]]:
         nonlocal transcription, verification_out
-        recheck_b64 = await asyncio.to_thread(_render_recheck_b64, orig_img, lines, raw_b64_image)
         run_r2b = _needs_logic_recheck(transcription, verification_out)
         if run_r2b:
             r2a, r2b = await asyncio.gather(
-                _run_visual_recheck(client, recheck_b64, transcription, verification_out),
+                _run_visual_recheck(client, raw_b64_image, transcription, verification_out),
                 _run_logic_recheck(client, transcription, verification_out),
             )
         else:
-            r2a = await _run_visual_recheck(client, recheck_b64, transcription, verification_out)
+            r2a = await _run_visual_recheck(client, raw_b64_image, transcription, verification_out)
             r2b = None
 
         subj = (r2a or {}).get("subject") or (r2b or {}).get("subject") or default_subject
@@ -1841,7 +1922,8 @@ async def call_cloud_llm(
             logic_id = r2a.get("logical_error_line_id")
             reason = str(r2a.get("reason") or "")
             if isinstance(ocr_id, int) and ocr_id >= 2:
-                updated, changed = await _zoom_verify_single_line(client, orig_img, lines, transcription, ocr_id)
+                ocr_bbox = await _locate_cached(ocr_id)
+                updated, changed = await _zoom_verify_single_line(client, orig_img, ocr_bbox, transcription, ocr_id)
                 if changed:
                     transcription = updated
                     new_ver = await _run_stage15(client, transcription)
@@ -1849,31 +1931,22 @@ async def call_cloud_llm(
                         verification_out = new_ver
                         new_bad = _find_first_mismatch_line(verification_out)
                         if new_bad is not None:
-                            content = await _run_stage2(
-                                client, transcription, verification_out, confirmed_error_id=new_bad, recheck_reason=reason, language=language
-                            )
-                            return content, (_filter_verification_for_error(verification_out, new_bad) or verification_out), lines
+                            return await _finish_confirmed_error(new_bad, reason=reason)
             if isinstance(logic_id, int) and logic_id >= 2:
-                content = await _run_stage2(
-                    client, transcription, verification_out, confirmed_error_id=logic_id, recheck_reason=reason, language=language
-                )
-                return content, (_filter_verification_for_error(verification_out, logic_id) or verification_out), lines
+                return await _finish_confirmed_error(logic_id, reason=reason)
 
         if r2b and not r2b.get("confirmed_clean", True):
             err_id = r2b.get("error_line_id")
             reason = str(r2b.get("reason") or "")
             if isinstance(err_id, int) and err_id >= 2:
-                content = await _run_stage2(
-                    client, transcription, verification_out, confirmed_error_id=err_id, recheck_reason=reason, language=language
-                )
-                return content, (_filter_verification_for_error(verification_out, err_id) or verification_out), lines
+                return await _finish_confirmed_error(err_id, reason=reason)
 
         audit_tag = (
             "Recheck Audit: CONFIRMED CLEAN (visual + symbolic + logical audit passed)"
             if run_r2b
             else "Recheck Audit: CONFIRMED CLEAN (visual + full symbolic verification passed)"
         )
-        return _make_clean_json(subj, top), (f"{verification_out}\n{audit_tag}".strip() if verification_out else audit_tag), lines
+        return _make_clean_json(subj, top), (f"{verification_out}\n{audit_tag}".strip() if verification_out else audit_tag), None
 
     if _all_step_lines_matched(transcription, verification_out):
         return await _confirm_zero_error()
@@ -1881,7 +1954,13 @@ async def call_cloud_llm(
     content = await _run_stage2(client, transcription, verification_out, language=language)
     parsed = _try_parse_llm_json(content)
     if parsed and parsed.get("has_error"):
-        return content, verification_out, lines
+        raw_ids = parsed.get("error_line_ids") or []
+        id_list = raw_ids if isinstance(raw_ids, list) else [raw_ids]
+        int_ids = [int(n) for item in id_list for n in re.findall(r"\d+", str(item)) if int(n) >= 2]
+        target_id = int_ids[0] if int_ids else (lines[-1]["id"] if lines else 2)
+        target_txt = str(parsed.get("error_line_transcription") or "")
+        final_bbox = await _locate_cached(target_id, text_override=target_txt)
+        return content, verification_out, final_bbox
 
     return await _confirm_zero_error(
         default_subject=(parsed or {}).get("subject") or "General",
@@ -1913,118 +1992,6 @@ def _grade_pair(row_dict: dict, problems: list, answer_1: str, answer_2: str):
     q1_attempts = row_dict.get("q1_attempts", 0) + (0 if row_dict.get("q1_solved") else 1)
     q2_attempts = row_dict.get("q2_attempts", 0) + (0 if row_dict.get("q2_solved") else 1)
     return q1_ok, q1_hint, q2_ok, q2_hint, q1_attempts, q2_attempts
-
-
-def draw_numbered_boxes(img: Image.Image, lines: list) -> Image.Image:
-    w, h = img.size
-    valid = [ln for ln in lines if ln.get("ymin") is not None]
-    if valid:
-        pad_x, pad_y = round(w * 0.02), round(h * 0.02)
-        cx1 = max(0, min(round(ln["xmin"] * w / 1000) for ln in valid) - pad_x)
-        cy1 = max(0, min(round(ln["ymin"] * h / 1000) for ln in valid) - pad_y)
-        cx2 = min(w, max(round(ln["xmax"] * w / 1000) for ln in valid) + pad_x)
-        cy2 = min(h, max(round(ln["ymax"] * h / 1000) for ln in valid) + pad_y)
-        cropped = img.crop((cx1, cy1, cx2, cy2))
-    else:
-        cx1, cy1, cropped = 0, 0, img.copy()
-
-    cropped = ImageEnhance.Sharpness(ImageOps.autocontrast(cropped, cutoff=1)).enhance(1.35)
-    cw, ch = cropped.size
-    margin, font_size = max(72, round(cw * 0.07)), max(22, round(ch * 0.026))
-    border_w, line_w, pad = max(4, round(cw * 0.004)), max(1, round(ch * 0.0015)), max(3, round(font_size * 0.18))
-
-    base = Image.new("RGBA", (cw + margin, ch), (255, 255, 255, 255))
-    base.paste(cropped.convert("RGBA"), (margin, 0))
-    cropped.close()
-    overlay = Image.new("RGBA", base.size, (0, 0, 0, 0))
-    draw = ImageDraw.Draw(overlay)
-    try:
-        font = ImageFont.load_default(size=font_size)
-    except TypeError:
-        font = ImageFont.load_default()
-
-    for line in valid:
-        y1, y2 = max(0, round(line["ymin"] * h / 1000) - cy1 - 2), min(ch, round(line["ymax"] * h / 1000) - cy1 + 2)
-        if line["id"] % 2 == 1:
-            draw.rectangle([margin, y1, cw + margin, y2], fill=(0, 175, 255, 22))
-        draw.line([(margin, y2), (cw + margin, y2)], fill=(0, 150, 220, 70), width=line_w)
-        draw.rectangle([margin - border_w - 4, y1, margin - 3, y2], fill=(0, 150, 220, 255))
-        tag = f"[{line['id']}]"
-        tb = draw.textbbox((0, 0), tag, font=font)
-        tw, th = tb[2] - tb[0], tb[3] - tb[1]
-        tx, ty = max(4, (margin - border_w - 8 - tw) // 2), max(2, min(ch - th - 4, (y1 + y2) // 2 - th // 2))
-        bx1, by1, bx2, by2 = draw.textbbox((tx, ty), tag, font=font)
-        draw.rectangle([bx1 - pad, by1 - pad, bx2 + pad, by2 + pad], fill=(0, 190, 245, 255))
-        draw.text((tx, ty), tag, fill=(0, 0, 0, 255), font=font)
-
-    out = Image.alpha_composite(base, overlay).convert("RGB")
-    base.close()
-    overlay.close()
-    return out
-
-
-def resolve_error_bbox(result: dict, lines: list):
-    valid = [ln for ln in (lines or []) if ln.get("ymin") is not None]
-    if not valid:
-        return None
-
-    # Never underline page headers or the given problem statement (line 1) when step lines exist
-    step_lines = [
-        ln for ln in valid
-        if ln["id"] >= 2 and "(header)" not in (ln.get("text") or "").lower()
-    ]
-    pool = step_lines or valid
-    by_id = {ln["id"]: ln for ln in pool}
-
-    raw_ids = result.get("error_line_ids")
-    if raw_ids is None and result.get("error_line_id") is not None:
-        raw_ids = [result["error_line_id"]]
-    if isinstance(raw_ids, (int, str)):
-        raw_ids = [raw_ids]
-
-    picked = []
-    if isinstance(raw_ids, list):
-        for item in raw_ids:
-            for num in re.findall(r"\d+", str(item)):
-                idx = int(num)
-                if idx in by_id and by_id[idx] not in picked:
-                    picked.append(by_id[idx])
-
-    if not picked and result.get("error_line_transcription"):
-        raw_target = str(result["error_line_transcription"])
-        target = normalize_text(raw_target)
-        if target:
-            picked = [
-                ln for ln in pool
-                if normalize_text(ln["text"]) == target or (len(target) >= 4 and target in normalize_text(ln["text"]))
-            ]
-        if not picked:
-            t_tokens = set(_RE_ALNUM_TOKENS.findall(raw_target.lower()))
-            best_ln, best_score = None, 0.0
-            for ln in pool:
-                l_tokens = set(_RE_ALNUM_TOKENS.findall(ln["text"].lower()))
-                if l_tokens and t_tokens:
-                    score = len(t_tokens & l_tokens) / max(len(t_tokens), len(l_tokens))
-                    if score > best_score:
-                        best_score, best_ln = score, ln
-            if best_ln and best_score >= 0.35:
-                picked = [best_ln]
-
-    if not picked:
-        if isinstance(raw_ids, list):
-            req_nums = [int(n) for item in raw_ids for n in re.findall(r"\d+", str(item)) if int(n) >= 2]
-            if req_nums:
-                target_id = req_nums[0]
-                picked = [min(pool, key=lambda ln: abs(ln["id"] - target_id))]
-        if not picked:
-            picked = [pool[-1]]
-
-    return [
-        max(0, min(p["ymin"] for p in picked) - 4),
-        max(0, min(p["xmin"] for p in picked) - 4),
-        min(1000, max(p["ymax"] for p in picked) + 6),
-        min(1000, max(p["xmax"] for p in picked) + 4),
-    ]
 
 
 def _replace_call(text: str, func_name: str, fmt) -> str:
@@ -2259,10 +2226,14 @@ def _prepare_upload(raw_bytes: bytes, session_id: str, orig_filename: str = "", 
         img.close()
         return None, filename, ""
 
-    ai_img = ImageEnhance.Sharpness(ImageOps.autocontrast(img, cutoff=1)).enhance(1.3)
+    # Compact 1024px AI image cuts vision prefill time ~27% while keeping full-res img for Zoom-Verify crops
+    ai_img = img.copy()
+    if max(ai_img.size) > MAX_AI_IMAGE_DIM:
+        ai_img.thumbnail((MAX_AI_IMAGE_DIM, MAX_AI_IMAGE_DIM), _RESAMPLE_LANCZOS)
+    ai_img = ImageEnhance.Sharpness(ImageOps.autocontrast(ai_img, cutoff=1)).enhance(1.3)
     try:
         ai_buf = io.BytesIO()
-        ai_img.save(ai_buf, format="JPEG", quality=86)
+        ai_img.save(ai_buf, format="JPEG", quality=82)
         b64 = base64.b64encode(ai_buf.getvalue()).decode("utf-8")
     finally:
         ai_img.close()
@@ -2304,7 +2275,7 @@ def health_check():
         "vision_cascade": NVIDIA_VISION_CASCADE,
         "text_cascade": NVIDIA_TEXT_CASCADE,
         "api_key_configured": bool(NVIDIA_API_KEY or os.getenv("NVIDIA_API_KEY", "").strip()),
-        "ram_mode": "render-512mb-vision",
+        "ram_mode": "render-512mb-ruler-vision",
     }
 
 
@@ -2329,6 +2300,7 @@ async def check_work(file: UploadFile = File(...), language: str = Form("en-GB")
 
     session_id = str(uuid.uuid4())
     img: Optional[Image.Image] = None
+    t_req = time.monotonic()
     try:
         raw_bytes = await file.read()
         cache_key = (hashlib.sha256(raw_bytes).hexdigest(), language)
@@ -2337,17 +2309,17 @@ async def check_work(file: UploadFile = File(...), language: str = Form("en-GB")
         if cached is not None:
             _, filename, _ = await asyncio.to_thread(_prepare_upload, raw_bytes, session_id, file.filename or "", False)
             del raw_bytes
-            lines, raw_text, verification_out = cached
+            error_bbox, raw_text, verification_out = cached
             print("--> Cache HIT! Returned instant verified result.")
         else:
             img, filename, b64 = await asyncio.to_thread(_prepare_upload, raw_bytes, session_id, file.filename or "", True)
             del raw_bytes
-            raw_text, verification_out, lines = await asyncio.wait_for(
+            raw_text, verification_out, error_bbox = await asyncio.wait_for(
                 call_cloud_llm(b64, orig_img=img, language=language),
                 timeout=120.0,
             )
             if _try_parse_llm_json(raw_text) is not None:
-                _cache_put(cache_key, (lines, raw_text, verification_out))
+                _cache_put(cache_key, (error_bbox, raw_text, verification_out))
     except asyncio.TimeoutError:
         raise HTTPException(
             status_code=504,
@@ -2361,12 +2333,10 @@ async def check_work(file: UploadFile = File(...), language: str = Form("en-GB")
 
     result = parse_llm_json(raw_text)
     has_error = bool(result.get("has_error", False))
-    error_bbox = resolve_error_bbox(result, lines) if has_error else None
+    final_bbox = error_bbox if has_error else None
     print(
-        "--> BBOX DEBUG:",
-        "error_line_ids=", result.get("error_line_ids"),
-        "resolved=", error_bbox,
-        "lines=", [(ln["id"], ln.get("ymin"), ln.get("ymax")) for ln in (lines or [])],
+        f"--> DONE in {time.monotonic() - t_req:.2f}s | has_error={has_error} "
+        f"| error_line_ids={result.get('error_line_ids')} | bbox={final_bbox}"
     )
     practice_problems = (
         _sanitize_practice_problems(result.get("practice_problems"), result.get("subject") or "Mathematics")
@@ -2388,8 +2358,8 @@ async def check_work(file: UploadFile = File(...), language: str = Form("en-GB")
             "has_error": int(has_error), "error_tag": error_tag,
             "error_display_name": result.get("error_display_name") or "",
             "error_line_transcription": error_line,
-            "error_bbox_json": json.dumps(error_bbox) if error_bbox else None,
-            "error_bbox": json.dumps(error_bbox) if error_bbox else None,
+            "error_bbox_json": json.dumps(final_bbox) if final_bbox else None,
+            "error_bbox": json.dumps(final_bbox) if final_bbox else None,
             "hidden_explanation": explanation, "verification_log": verification_out or "",
             "practice_json": json.dumps(practice_problems), "practice_problems": json.dumps(practice_problems),
             "counts_for_mastery": 0 if is_dup_solved else 1,
@@ -2423,7 +2393,7 @@ async def check_work(file: UploadFile = File(...), language: str = Form("en-GB")
         "session_id": session_id,
         "has_error": has_error,
         "rechecked": not has_error,
-        "error_bbox": error_bbox,
+        "error_bbox": final_bbox,
         "error_line_ids": result.get("error_line_ids") or [],
         "verification_log": "" if has_error else (verification_out or ""),
         "practice_problems": [
@@ -2516,7 +2486,7 @@ async def practice_skill(req: PracticeSkillRequest):
     )
     raw_content = await _llm_chat(
         _get_http_client(), DRILL_PROMPT, user_prompt,
-        max_tokens=4096, json_mode=True, thinking_level="LOW",
+        max_tokens=2048, json_mode=True, thinking_level="LOW",
         stage_label="NVIDIA NIM drill generation", raise_on_error=True,
     )
     parsed = _try_parse_json_with_key(raw_content, "practice_problems")
