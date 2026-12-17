@@ -19,7 +19,6 @@ from datetime import datetime, timezone
 from functools import lru_cache
 from pathlib import Path
 from typing import Dict, List, Optional, Set, Tuple
-
 import httpx
 from fastapi import FastAPI, File, Form, HTTPException, Response, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
@@ -28,6 +27,81 @@ from PIL import Image, ImageDraw, ImageEnhance, ImageFile, ImageFont, ImageOps
 from pydantic import BaseModel
 
 from db import get_conn, init_db
+import os
+import httpx
+
+NVIDIA_API_KEY = os.getenv("NVIDIA_API_KEY", "").strip()
+NVIDIA_BASE_URL = os.getenv(
+    "NVIDIA_BASE_URL", "https://integrate.api.nvidia.com/v1/chat/completions"
+).strip()
+NVIDIA_VISION_MODEL = os.getenv(
+    "NVIDIA_VISION_MODEL", "nvidia/nemotron-3.5-super-vl-120b-a12b"
+).strip()
+NVIDIA_TEXT_MODEL = os.getenv(
+    "NVIDIA_TEXT_MODEL", "nvidia/nemotron-3.5-lightning-30b-a3b"
+).strip()
+
+
+async def call_nvidia_nim(
+    prompt: str,
+    image_b64: str | None = None,
+    image_mime: str = "image/jpeg",
+    system_prompt: str | None = None,
+    max_tokens: int = 4096,
+    enable_thinking: bool = False,
+    timeout: float = 75.0,
+) -> str:
+    if not NVIDIA_API_KEY:
+        raise RuntimeError("NVIDIA_API_KEY is not configured.")
+
+    messages = []
+    if system_prompt:
+        # NVIDIA NIM only supports structured content arrays on role="user"
+        messages.append({"role": "system", "content": system_prompt})
+
+    if image_b64:
+        model = NVIDIA_VISION_MODEL
+        temperature = 0.6  # NVIDIA's recommended default for vision on Nemotron 3.5 Super VL
+        user_content = [
+            {"type": "text", "text": prompt},
+            {
+                "type": "image_url",
+                "image_url": {"url": f"data:{image_mime};base64,{image_b64}"},
+            },
+        ]
+    else:
+        model = NVIDIA_TEXT_MODEL
+        temperature = 0.4
+        user_content = prompt
+
+    messages.append({"role": "user", "content": user_content})
+
+    payload = {
+        "model": model,
+        "messages": messages,
+        "max_tokens": max_tokens,
+        "temperature": temperature,
+        "top_p": 0.95,
+        "stream": False,
+        "chat_template_kwargs": {"enable_thinking": enable_thinking},
+    }
+
+    headers = {
+        "Authorization": f"Bearer {NVIDIA_API_KEY}",
+        "Content-Type": "application/json",
+        "Accept": "application/json",
+    }
+
+    async with httpx.AsyncClient(timeout=timeout) as client:
+        resp = await client.post(NVIDIA_BASE_URL, headers=headers, json=payload)
+        resp.raise_for_status()
+        data = resp.json()
+
+    choice = data["choices"][0]
+    content = (choice.get("message") or {}).get("content") or ""
+    if not content and choice.get("finish_reason") == "length":
+        raise RuntimeError("Model ran out of max_tokens before emitting content.")
+    return content
 
 ImageFile.LOAD_TRUNCATED_IMAGES = True
 
