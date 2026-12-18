@@ -39,6 +39,13 @@ try:
 except ImportError:
     pass
 
+
+# ---------------------------------------------------------------------------
+# NVIDIA NIM Configuration (only NVIDIA_API_KEY is required)
+# Guardrail: automatically ignore stale weak-model overrides (lightning/nano/mini)
+# Vision cascade: Qwen 4 35B VL -> Nemotron 3.5 Super VL 120B
+# Text cascade:   Nemotron 3.5 Super VL 120B -> Qwen 4 35B -> Nemotron 3 Ultra 550B
+# ---------------------------------------------------------------------------
 def _env_model(var_name: str, default: str) -> str:
     val = os.getenv(var_name, "").strip()
     if not val or any(w in val.lower() for w in ("lightning", "nano", "mini")):
@@ -86,7 +93,7 @@ ALLOWED_ORIGINS = [
 MAX_UPLOAD_BYTES = 10 * 1024 * 1024
 MAX_FULL_IMAGE_DIM = 1400
 MAX_AI_IMAGE_DIM = 1048
-MAX_ZOOM_CROP_WIDTH = 960
+MAX_ZOOM_CROP_WIDTH = 860
 MAX_CACHE_ENTRIES = 6
 MAX_STORED_UPLOADS = 15
 SYMPY_WORKER_MAX_CALLS = 15
@@ -118,7 +125,7 @@ _RESAMPLE_LANCZOS = getattr(Image, "Resampling", Image).LANCZOS
 _RE_FENCED_PY = re.compile(r"\x60{3}(?:python)?\s*\n(.*?)\x60{3}", re.DOTALL | re.IGNORECASE)
 _RE_OPEN_PY = re.compile(r"\x60{3}(?:python)?\s*\n(.*)", re.DOTALL | re.IGNORECASE)
 _RE_PY_START = re.compile(r"^\s*(?:import |from |def |verify_|[a-zA-Z_]\w*\s*=)")
-_RE_SP_HELPER = re.compile(r"\b(?:sp|sympy)\.(verify_(?:integral|derivative|equiv|equations|values))\b")
+_RE_SP_HELPER = re.compile(r"\b(?:sp|sympy)\.(verify_(?:integral|derivative|equiv|equations|values)|integrate)\b")
 _RE_LINE_ID = re.compile(r"^\s*\[(\d+)\]")
 _RE_DEF_WORD = re.compile(r"\b(?:let|given|where|suppose|put|substitute|define|def|if|prove|find|solve|calculate)\b", re.IGNORECASE)
 _RE_HARD_OPS = re.compile(
@@ -205,9 +212,9 @@ Output ONLY valid JSON:
 VERIFY_PROMPT = (
     "Write ONE compact, executable Python 3 SymPy verification script covering EVERY computational/mathematical step line [2]..[N] "
     "(plain integer keys matching EXACT [k] line numbers, literal student expressions/numbers—NEVER fix student mistakes, Rational(p, q) for fractions, ** for powers, ZERO comments).\n"
-    "Pre-imported globals (call helpers directly WITHOUT any sp. prefix!): sp, math, Latin/Greek symbols (a..z, A..W, alpha..sigma), "
-    "trig/inverse-trig (sin..csc, asin..acsc, arcsin..arccsc), hyperbolic, log/ln/sqrt/exp/pi/E/Rational/Abs/diff/integrate/limit/oo/factorial/binomial, and 5 helpers:\n"
-    "1. Indefinite integral (NEVER integrate manually; let SymPy differentiate): verify_integral(integrand, {k: ('integral'|'result', expr), ...}, var=x)\n"
+    "Pre-imported globals (call helpers directly WITHOUT any sp. prefix!): sp, math, Latin/Greek symbols (a..z, A..Z, alpha..tau, C1..C3, mu0, eps0), "
+    "trig/inverse-trig (sin..csc, asin..acsc, arcsin..arccsc), hyperbolic, log/ln/sqrt/exp/pi/e/E/Rational/Abs/diff/integrate/limit/oo/factorial/binomial, and 5 helpers:\n"
+    "1. Indefinite integral (NEVER call symbolic integrate manually—pass raw integrand for 'integral' steps and antiderivative for 'result' steps; for u-substitution steps, substitute u back in terms of x or pass subs={u: g(x)}): verify_integral(integrand, {k: ('integral'|'result', expr), ...}, var=x, subs=None)\n"
     "2. Explicit derivative (single function y = f(x)): verify_derivative(original_expr, {k: expr, ...}, var=x)\n"
     "   - Pass RHS expression verbatim; use diff(...) when the student writes an unevaluated d(...)/dx.\n"
     "3. Symbolic simplification / identity / symbolic Physics derivation: verify_equiv(target_expr, {k: expr, ...})\n"
@@ -223,7 +230,7 @@ VERIFY_PROMPT = (
     "CRITICAL RULES:\n"
     "- Every dict key k MUST match the EXACT [k] line number above (NEVER renumber or shift keys).\n"
     "- Skip prose-only connective lines (e.g. 'differentiating both sides', 'rate of change equals:') — omit their key.\n"
-    "- Output EXECUTABLE code only (NEVER comment out the verify_* call!). Use ONE helper call covering ALL computational lines through N.\n"
+    "- Output EXECUTABLE code only (NEVER comment out the verify_* call! NEVER call sp.solve() or sp.simplify() on slow transcendental expressions). Use ONE helper call covering ALL computational lines through N.\n"
     "Output ONLY one fenced Python code block (or SKIP)."
 )
 
@@ -294,14 +301,14 @@ VERIFY_HARNESS = '''
 import math
 import sympy as sp
 
-a, b, c, d, f, g, h, k, m, n, p, q, r, s, t, u, v, w, x, y, z = sp.symbols(
-    "a b c d f g h k m n p q r s t u v w x y z", real=True
+a, b, c, d, f, g, h, i, j, k, l, m, n, o, p, q, r, s, t, u, v, w, x, y, z = sp.symbols(
+    "a b c d f g h i j k l m n o p q r s t u v w x y z", real=True
 )
-A, B, C, D, F, G, H, K, L, M, P, Q, R, T, U, V, W = sp.symbols(
-    "A B C D F G H K L M P Q R T U V W", real=True
+A, B, C, D, F, G, H, I, J, K, L, M, N, P, Q, R, S, T, U, V, W, X, Y, Z = sp.symbols(
+    "A B C D F G H I J K L M N P Q R S T U V W X Y Z", real=True
 )
-alpha, beta, gamma, delta, theta, phi, psi, omega, lam, mu, rho, sigma = sp.symbols(
-    "alpha beta gamma delta theta phi psi omega lam mu rho sigma", real=True
+alpha, beta, gamma, delta, epsilon, theta, phi, psi, omega, lam, mu, rho, sigma, tau = sp.symbols(
+    "alpha beta gamma delta epsilon theta phi psi omega lam mu rho sigma tau", real=True
 )
 sqrt, log, ln = sp.sqrt, sp.log, sp.log
 sin, cos, tan, cot, sec, csc = sp.sin, sp.cos, sp.tan, sp.cot, sp.sec, sp.csc
@@ -309,12 +316,33 @@ asin, acos, atan, acot, asec, acsc = sp.asin, sp.acos, sp.atan, sp.acot, sp.asec
 arcsin, arccos, arctan, arccot = sp.asin, sp.acos, sp.atan, sp.acot
 arcsec, arccsc = sp.asec, sp.acsc
 sinh, cosh, tanh = sp.sinh, sp.cosh, sp.tanh
-exp, pi, E, Abs, Rational = sp.exp, sp.pi, sp.E, sp.Abs, sp.Rational
-diff, integrate, limit, oo, factorial, binomial = (
-    sp.diff, sp.integrate, sp.limit, sp.oo, sp.factorial, sp.binomial
+C1, C2, C3, c1, c2, c3, K1, K2, mu0, eps0 = sp.symbols("C1 C2 C3 c1 c2 c3 K1 K2 mu0 eps0", real=True)
+C_1, C_2 = C1, C2
+e, exp, pi, E, Abs, Rational = sp.E, sp.exp, sp.pi, sp.E, sp.Abs, sp.Rational
+diff, limit, oo, factorial, binomial = (
+    sp.diff, sp.limit, sp.oo, sp.factorial, sp.binomial
 )
 
-_CONST_NAMES = {"C", "C1", "C2", "C_1", "C_2", "c", "c1", "c_1", "k", "K"}
+def integrate(expr, *args, **kwargs):
+    """Fast, timeout-proof integrate (never hangs in slow symbolic Risch):
+    - Indefinite integral -> unevaluated sp.Integral (instant FTC diff in verify_integral).
+    - Numeric definite integral -> fast numerical quadrature via .evalf() in milliseconds.
+    - Parameterized definite integral -> unevaluated sp.Integral (evaluated numerically once parameters are substituted).
+    """
+    expr_s = sp.sympify(expr)
+    if args and any(isinstance(arg, (tuple, list)) and len(arg) == 3 for arg in args):
+        integ = sp.Integral(expr_s, *args)
+        if not integ.free_symbols:
+            try:
+                val = complex(integ.evalf())
+                if abs(val.imag) < 1e-6 and math.isfinite(val.real):
+                    return sp.Float(val.real)
+            except Exception:
+                pass
+        return integ
+    return sp.Integral(expr_s, *args) if args else sp.Integral(expr_s, x)
+
+_CONST_NAMES = {"C", "C1", "C2", "C3", "C_1", "C_2", "c", "c1", "c2", "c3", "c_1", "k", "K", "K1", "K2"}
 
 def _line_num(k_id):
     if isinstance(k_id, int):
@@ -340,9 +368,9 @@ def _apply_subs(expr, subs_map):
 
 def _pretty_expr(expr):
     try:
-        return str(sp.expand_mul(sp.nsimplify(_strip_abs(expr), rational=True)))
+        return str(_strip_abs(expr))[:220]
     except Exception:
-        return str(expr)
+        return str(expr)[:220]
 
 def _eval_real(expr, subs_map):
     val = complex(_apply_subs(expr, subs_map).evalf())
@@ -360,6 +388,13 @@ def _pick_point_dicts(exprs, count=2):
         [2.63, 3.47, 4.31, 5.57, 6.41, 7.19, 1.93, 4.87],
         [-0.41, 0.59, -0.73, 0.29, -0.17, 0.83, -0.67, 0.47],
         [0.43, 1.87, 0.67, 2.53, 0.81, 3.29, 0.29, 4.13],
+        [0.037, 0.061, 0.079, 0.023, 0.053, 0.083, 0.019, 0.071],
+        [0.013, 0.029, 0.041, 0.017, 0.031, 0.047, 0.011, 0.039],
+        [12.37, 17.61, 23.79, 31.23, 41.53, 53.83, 19.19, 27.71],
+        [105.37, 127.61, 143.79, 161.23, 181.53, 203.83, 119.19, 137.71],
+        [-2.37, -3.61, -4.79, -5.23, -6.53, -7.83, -1.91, -4.13],
+        [-12.37, -17.61, -23.79, -31.23, -41.53, -53.83, -19.19, -27.71],
+        [-105.37, -127.61, -143.79, -161.23, -181.53, -203.83, -119.19, -137.71],
     ]
     valid = []
     for pool in pools:
@@ -379,7 +414,12 @@ def _fmt_pts(subs_map):
 
 def _diff_by_name(expr, var):
     var_name = var.name if hasattr(var, "name") else str(var)
-    target_sym = next((s for s in expr.free_symbols if s.name == var_name), sp.Symbol(var_name, real=True))
+    syms = list(expr.free_symbols)
+    for it in expr.atoms(sp.Integral):
+        for lim in it.limits:
+            if len(lim) >= 1 and hasattr(lim[0], "name"):
+                syms.append(lim[0])
+    target_sym = next((s for s in syms if s.name == var_name), sp.Symbol(var_name, real=True))
     return sp.diff(expr, target_sym)
 
 def _same_expr(e1, e2):
@@ -395,7 +435,26 @@ def _same_expr(e1, e2):
     except Exception:
         return False
 
-def verify_integral(integrand, steps, var=x):
+def _apply_integral_subs(expr, kind, var, subs_map):
+    if not subs_map:
+        return expr, False
+    by_name = {(sk.name if hasattr(sk, "name") else str(sk)): sp.sympify(sv) for sk, sv in subs_map.items()}
+    expr_syms = {s.name for s in expr.free_symbols}
+    for it in expr.atoms(sp.Integral):
+        for lim in it.limits:
+            if len(lim) >= 1 and hasattr(lim[0], "name"):
+                expr_syms.add(lim[0].name)
+    matched_sub = next((name for name in by_name if name in expr_syms), None)
+    if matched_sub is None:
+        return expr, False
+    sub_expr = by_name[matched_sub]
+    sub_sym = sp.Symbol(matched_sub, real=True)
+    if kind == "result":
+        return _apply_subs(expr, by_name), False
+    base_u = _diff_by_name(_strip_abs(expr), sub_sym) if expr.has(sp.Integral) else expr
+    return _apply_subs(base_u, by_name) * _diff_by_name(sub_expr, var), True
+
+def verify_integral(integrand, steps, var=x, subs=None):
     target = sp.sympify(integrand)
     var_name = var.name if hasattr(var, "name") else str(var)
     keep_names = {sym.name for sym in target.free_symbols} | {var_name}
@@ -406,7 +465,14 @@ def verify_integral(integrand, steps, var=x):
         kind, raw_expr = item if (isinstance(item, tuple) and len(item) == 2) else ("result", item)
         try:
             expr = _zero_extra_consts(raw_expr, keep_names)
-            check_expr = _diff_by_name(_strip_abs(expr), var) if kind == "result" else expr
+            expr_sub, already_diffed = _apply_integral_subs(expr, kind, var, subs)
+            extra_syms = {s.name for s in expr_sub.free_symbols} - keep_names
+            if extra_syms and var_name not in {s.name for s in expr_sub.free_symbols}:
+                raise ValueError(f"unsubstituted variable {sorted(extra_syms)[0]}")
+            if already_diffed:
+                check_expr = expr_sub
+            else:
+                check_expr = _diff_by_name(_strip_abs(expr_sub), var) if (kind == "result" or expr_sub.has(sp.Integral)) else expr_sub
             step_pts = _pick_point_dicts([target, check_expr]) or pts
             if not step_pts:
                 raise ValueError("no valid real test point")
@@ -692,7 +758,7 @@ for _raw in sys.stdin:
         _code = _req["code"]
         _ns = dict(_BASE_NS)
         sys.stdout, sys.stderr = _buf_out, _buf_err
-        signal.alarm(5)
+        signal.alarm(7)
         exec(_code, _ns, _ns)
         _ok = True
     except Exception as _e:
@@ -727,7 +793,11 @@ class _SympyWorker:
         self._lock = threading.Lock()
         self._proc: Optional[subprocess.Popen] = None
         self._calls = 0
+        self._warm = False
         self._script = VERIFY_HARNESS + "\n" + _SYMPY_WORKER_LOOP
+
+    def is_warm(self) -> bool:
+        return self._warm and self._proc is not None and self._proc.poll() is None
 
     def _spawn(self) -> subprocess.Popen:
         self._calls = 0
@@ -752,6 +822,7 @@ class _SympyWorker:
                     pass
             self._proc = None
             self._calls = 0
+            self._warm = False
 
     def close(self) -> None:
         with self._lock:
@@ -761,7 +832,9 @@ class _SympyWorker:
         def _bg():
             try:
                 with self._lock:
-                    self._exchange_locked({"mode": "ping"}, timeout=8.0)
+                    resp = self._exchange_locked({"mode": "ping"}, timeout=8.0)
+                    if resp and resp.get("ok"):
+                        self._warm = True
                 print("--> SymPy worker pre-warmed and ready.")
             except Exception as e:
                 print("--> SymPy pre-warm note:", e)
@@ -790,6 +863,7 @@ class _SympyWorker:
             if payload.get("mode") != "ping":
                 self._calls += 1
             resp = json.loads(line)
+            self._warm = True
             if self._calls >= SYMPY_WORKER_MAX_CALLS:
                 self._kill_locked()
             return resp
@@ -798,7 +872,7 @@ class _SympyWorker:
             self._kill_locked()
             return None
 
-    def run(self, code: str, timeout: float = 8.0) -> Tuple[str, str]:
+    def run(self, code: str, timeout: float = 10.0) -> Tuple[str, str]:
         with self._lock:
             resp = self._exchange_locked({"mode": "verify", "code": code}, timeout)
             if resp is None:
@@ -1046,7 +1120,7 @@ async def _llm_chat(
         _apply_model_thinking_params(payload, model_name, enable_thinking)
 
         has_fallback_left = m_idx < len(models_to_try) - 1
-        req_timeout = (28.0 if enable_thinking else 18.0) if has_fallback_left else 75.0
+        req_timeout = (30.0 if enable_thinking else (25.0 if max_tokens >= 2500 else 18.0)) if has_fallback_left else 75.0
 
         for attempt in range(2):
             try:
@@ -1055,9 +1129,9 @@ async def _llm_chat(
                 )
             except httpx.HTTPError as net_err:
                 last_status, last_text = 503, str(net_err)
-                _MODEL_COOLDOWN_UNTIL[model_name] = time.monotonic() + 180.0
+                _MODEL_COOLDOWN_UNTIL[model_name] = time.monotonic() + 90.0
                 if has_fallback_left:
-                    print(f"--> {stage_label} ({model_name}) network/timeout error; cooling down 3m & failing over...")
+                    print(f"--> {stage_label} ({model_name}) network/timeout error; cooling down 90s & failing over...")
                     break
                 await asyncio.sleep(1.5)
                 continue
@@ -1121,9 +1195,9 @@ async def _llm_chat(
                 continue
 
             if resp.status_code in (502, 503, 504, 529):
-                _MODEL_COOLDOWN_UNTIL[model_name] = time.monotonic() + 180.0
+                _MODEL_COOLDOWN_UNTIL[model_name] = time.monotonic() + 90.0
                 if has_fallback_left:
-                    print(f"--> {stage_label} ({model_name}) HTTP {resp.status_code}; cooling down 3m & failing over...")
+                    print(f"--> {stage_label} ({model_name}) HTTP {resp.status_code}; cooling down 90s & failing over...")
                     break
                 await asyncio.sleep(1.5 * (attempt + 1))
                 continue
@@ -1503,7 +1577,7 @@ async def _run_stage15(
     if not s15_raw:
         return ""
     out, err = await asyncio.to_thread(run_safe_python_verifier, s15_raw)
-    if (out and not err) or (not err) or "TimeoutError" in err:
+    if (out and not err) or (not err):
         return out
 
     repair_raw = await _llm_chat(
@@ -2275,6 +2349,7 @@ def health_check():
         "vision_cascade": NVIDIA_VISION_CASCADE,
         "text_cascade": NVIDIA_TEXT_CASCADE,
         "api_key_configured": bool(NVIDIA_API_KEY or os.getenv("NVIDIA_API_KEY", "").strip()),
+        "sympy_warm": _sympy_worker.is_warm(),
         "ram_mode": "render-512mb-ruler-vision",
     }
 
