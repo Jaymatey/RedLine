@@ -212,7 +212,7 @@ Output ONLY valid JSON:
 VERIFY_PROMPT = (
     "Write ONE compact, executable Python 3 SymPy verification script covering EVERY computational/mathematical step line [2]..[N] "
     "(plain integer keys matching EXACT [k] line numbers, literal student expressions/numbers—NEVER fix student mistakes, Rational(p, q) for fractions, ** for powers, ZERO comments).\n"
-    "Pre-imported globals (call helpers directly WITHOUT any sp. prefix!): sp, math, Latin/Greek symbols (a..z, A..W, alpha..sigma), "
+    "Pre-imported globals (call helpers directly WITHOUT any sp. prefix!): sp, math, Latin/Greek symbols (a..z, A..Z, alpha..tau, C1..C3, mu0, eps0), "
     "trig/inverse-trig (sin..csc, asin..acsc, arcsin..arccsc), hyperbolic, log/ln/sqrt/exp/pi/E/Rational/Abs/diff/integrate/limit/oo/factorial/binomial, and 5 helpers:\n"
     "1. Indefinite integral (NEVER call symbolic integrate manually—pass raw integrand for 'integral' steps and antiderivative for 'result' steps; for u-substitution steps, substitute u back in terms of x or pass subs={u: g(x)}): verify_integral(integrand, {k: ('integral'|'result', expr), ...}, var=x, subs=None)\n"
     "2. Explicit derivative (single function y = f(x)): verify_derivative(original_expr, {k: expr, ...}, var=x)\n"
@@ -305,7 +305,7 @@ a, b, c, d, f, g, h, i, j, k, l, m, n, o, p, q, r, s, t, u, v, w, x, y, z = sp.s
     "a b c d f g h i j k l m n o p q r s t u v w x y z", real=True
 )
 A, B, C, D, F, G, H, I, J, K, L, M, N, P, Q, R, S, T, U, V, W, X, Y, Z = sp.symbols(
-    "A B C D F G H I J K L M N P Q R T U V W X Y Z", real=True
+    "A B C D F G H I J K L M N P Q R S T U V W X Y Z", real=True
 )
 alpha, beta, gamma, delta, epsilon, theta, phi, psi, omega, lam, mu, rho, sigma, tau = sp.symbols(
     "alpha beta gamma delta epsilon theta phi psi omega lam mu rho sigma tau", real=True
@@ -807,7 +807,7 @@ class _SympyWorker:
             [sys.executable, "-u", "-c", self._script],
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
             text=True,
             cwd="/tmp",
         )
@@ -860,6 +860,12 @@ class _SympyWorker:
                 return {"_timeout": True}
             line = proc.stdout.readline()
             if not line:
+                try:
+                    err_txt = (proc.stderr.read() or "").strip() if proc.stderr else ""
+                    if err_txt:
+                        print("--> SymPy worker crashed:", err_txt[-400:])
+                except Exception:
+                    pass
                 self._kill_locked()
                 return None
             if payload.get("mode") != "ping":
