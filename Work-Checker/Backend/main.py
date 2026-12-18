@@ -24,7 +24,7 @@ import httpx
 from fastapi import FastAPI, File, Form, HTTPException, Response, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
-from PIL import Image, ImageDraw, ImageEnhance, ImageFile, ImageFont, ImageOps
+from PIL import Image, ImageDraw, ImageEnhance, ImageFile, ImageFilter, ImageFont, ImageOps
 from pydantic import BaseModel
 
 from db import get_conn, init_db
@@ -52,6 +52,7 @@ GEMINI_API_KEY = (
 GEMINI_BASE_URL = os.getenv(
     "GEMINI_BASE_URL", "https://generativelanguage.googleapis.com/v1beta"
 ).strip().rstrip("/")
+
 GEMINI_VISION_MODEL = _env_model("GEMINI_VISION_MODEL", "gemini-4-hydrogen")
 GEMINI_VISION_FALLBACK = _env_model("GEMINI_VISION_FALLBACK", "gemini-3.8-flash")
 GEMINI_VISION_FALLBACK_2 = _env_model("GEMINI_VISION_FALLBACK_2", "gemini-3.5-flash-lite")
@@ -64,23 +65,8 @@ GEMINI_DEEP_THINKING = os.getenv("GEMINI_DEEP_THINKING", "false").strip().lower(
     "1",
     "true",
     "yes",
->>>>>>> e37d1ca (Fix Gemini free-tier cascade, timeouts, and cooldown handling)
 )
-GEMINI_BASE_URL = os.getenv(
-    "GEMINI_BASE_URL", "https://generativelanguage.googleapis.com/v1beta"
-).strip().rstrip("/")
 
-<<<<<<< HEAD
-GEMINI_VISION_MODEL = _env_model("GEMINI_VISION_MODEL", "gemini-4-neon")
-GEMINI_VISION_FALLBACK = _env_model("GEMINI_VISION_FALLBACK", "gemini-4-hydrogen")
-GEMINI_VISION_FALLBACK_2 = _env_model("GEMINI_VISION_FALLBACK_2", "gemini-3.5-flash-lite")
-
-GEMINI_TEXT_MODEL = _env_model("GEMINI_TEXT_MODEL", "gemini-4-neon")
-GEMINI_TEXT_FALLBACK = _env_model("GEMINI_TEXT_FALLBACK", "gemini-4-hydrogen")
-GEMINI_TEXT_FALLBACK_2 = _env_model("GEMINI_TEXT_FALLBACK_2", "gemini-3.5-flash-lite")
-
-=======
->>>>>>> e37d1ca (Fix Gemini free-tier cascade, timeouts, and cooldown handling)
 GEMINI_VISION_CASCADE = [
     m
     for m in dict.fromkeys(
@@ -101,9 +87,9 @@ ALLOWED_ORIGINS = [
 ]
 
 MAX_UPLOAD_BYTES = 10 * 1024 * 1024
-MAX_FULL_IMAGE_DIM = 1800
-MAX_AI_IMAGE_DIM = 1536
-MAX_ZOOM_CROP_WIDTH = 1200
+MAX_FULL_IMAGE_DIM = 1900
+MAX_AI_IMAGE_DIM = 1600
+MAX_ZOOM_CROP_WIDTH = 1280
 MAX_CACHE_ENTRIES = 6
 MAX_STORED_UPLOADS = 15
 SYMPY_WORKER_MAX_CALLS = 15
@@ -194,13 +180,13 @@ STAGE1_TRANSCRIBE_PROMPT = """You are reading a student's handwritten or typed S
 Transcribe every logical problem statement and solution step cleanly in ONE compact JSON response:
 
 - "lines": List of {"id": 1, "text": "..."} in strict top-to-bottom order (id = 1, 2, 3, ...).
-  * IGNORE blank margins, scratched-out/crossed-out words, and printed notebook metadata ("Date", "Page", page numbers).
-  * MERGE multi-line wrapped prose paragraphs (such as a multi-line word problem at the top) into ONE single entry — the full given question MUST be id = 1.
+  * IGNORE blank margins, scratched-out/crossed-out words, rough side-scratch arithmetic, and printed notebook metadata ("Date", "Page", page numbers).
+  * MERGE multi-line wrapped prose paragraphs (such as a multi-line word problem at the top) into ONE single entry — the full given question MUST be id = 1. Double-check every given number, unit, sign, and exponent in id = 1 against the raw ink strokes.
   * Keep EVERY distinct mathematical, physics, chemistry, or code step/equation as its own separate entry (id = 2, 3, ...). If one long equation wraps onto a continuation line (e.g. a trailing "× (...)" directly underneath), merge that wrapped continuation into the same equation entry.
   * Transcribe VERBATIM as clean plain text/LaTeX (or exact code):
-    - Inspect EVERY glyph with extreme care: powers of 10 (e.g. 10^{-2} vs 10^{-3} vs 10^{-4} vs 10^{-6}), exponents, stacked fractions, inverse superscripts (^{-1} vs no ^{-1}), primes, subscripts, radicals, +/- signs, decimal points, physical units, chemical subscripts/charges, and code operators (=, ==, <=, <).
-    - Calibrate the student's handwriting across ALL lines (especially line 1 and the boxed/final answer) to disambiguate lookalike glyphs (open-top 4 vs 5/h/9, 2 vs z, 1 vs 7/l, 0 vs 6, 5 vs s, t vs +, u vs v, n vs h).
-    - NEVER silently auto-correct a student's mistake! Transcribe EXACTLY what the student wrote (wrong exponent, dropped sign, missing ^{-1}, wrong coefficient, wrong unit, or off-by-one loop bound).
+    - Inspect EVERY glyph with extreme care: powers of 10 (e.g. 10^{-2} vs 10^{-3} vs 10^{-4} vs 10^{-6}), exponents (x^2 vs x^3), stacked fractions, inverse superscripts (^{-1} vs no ^{-1}), primes, subscripts, radicals, +/- signs, decimal points, physical units, chemical subscripts/charges, and code operators (=, ==, <=, <).
+    - Calibrate the student's handwriting across ALL lines (especially line 1 and the boxed/final answer) to disambiguate lookalike glyphs (open-top 4 vs 5/h/9, 2 vs z, 1 vs 7/l, 0 vs 6, 5 vs s, t vs +, u vs v, n vs h, 3 vs 5/8).
+    - NEVER silently auto-correct a student's mistake! Transcribe EXACTLY what the student wrote (e.g. wrong inner derivative like 3x instead of 6x, wrong exponent, dropped sign, missing ^{-1}, wrong coefficient, wrong unit, or off-by-one loop bound).
 
 Output ONLY valid JSON:
 {"lines":[{"id":1,"text":"..."},{"id":2,"text":"..."}]}"""
@@ -219,7 +205,7 @@ Output ONLY valid JSON:
 VERIFY_PROMPT = (
     "Write ONE compact, executable Python 3 SymPy verification script covering EVERY computational/mathematical step line [2]..[N] "
     "(plain integer keys matching EXACT [k] line numbers, literal student expressions/numbers—NEVER fix student mistakes, Rational(p, q) for fractions, ** for powers, ZERO comments).\n"
-    "Pre-imported globals (call helpers directly WITHOUT any sp. prefix!): sp, math, Latin/Greek symbols (a..z, A..W, alpha..sigma), "
+    "Pre-imported globals (call helpers directly WITHOUT any sp. prefix!): sp, math, Latin/Greek symbols (a..z except e, A..Z except E/O, alpha..sigma), "
     "trig/inverse-trig (sin..csc, asin..acsc, arcsin..arccsc), hyperbolic, log/ln/sqrt/exp/pi/E/Rational/Abs/diff/integrate/limit/oo/factorial/binomial, and 5 helpers:\n"
     "1. Indefinite integral (NEVER call symbolic integrate manually—pass raw integrand for 'integral' steps and antiderivative for 'result' steps; for u-substitution steps, substitute u back in terms of x or pass subs={u: g(x)}): verify_integral(integrand, {k: ('integral'|'result', expr), ...}, var=x, subs=None)\n"
     "2. Explicit derivative (single function y = f(x)): verify_derivative(original_expr, {k: expr, ...}, var=x)\n"
@@ -245,7 +231,7 @@ ZOOM_LINE_PROMPT = (
     "You are performing a careful, independent transcription of ONE zoomed-in line from a student's handwritten or typed STEM/CS work.\n"
     "If two images are provided, Image 1 is the LEFT half and Image 2 is the RIGHT half of the same line with overlap (do not duplicate overlapped symbols).\n"
     "Read the actual ink strokes directly from the cropped image(s)—do NOT guess from memory. "
-    "Pay special attention to visually confusable handwritten glyphs (such as powers of 10 like 10^{-2} vs 10^{-3} vs 10^{-4}, open-top 4 vs 5/h/9, 2 vs z, 1 vs 7/l, 0 vs 6, minus vs equals, exponents, inverse superscripts ^{-1}, primes, fractions, radicals, units, and code operators). "
+    "Pay special attention to visually confusable handwritten glyphs (such as powers of 10 like 10^{-2} vs 10^{-3} vs 10^{-4}, open-top 4 vs 5/h/9, 2 vs z, 1 vs 7/l, 0 vs 6, 3 vs 5/8, minus vs equals, exponents, inverse superscripts ^{-1}, primes, fractions, radicals, units, and code operators). "
     "Use the surrounding notation context ONLY to calibrate the student's handwriting style and symbol names—NEVER fix a genuine mathematical, scientific, or coding error.\n"
     "Output ONLY the single verbatim transcribed line (no line number prefix, no commentary, no $$ wrapper)."
 )
@@ -312,7 +298,7 @@ a, b, c, d, f, g, h, i, j, k, l, m, n, o, p, q, r, s, t, u, v, w, x, y, z = sp.s
     "a b c d f g h i j k l m n o p q r s t u v w x y z", real=True
 )
 A, B, C, D, F, G, H, I, J, K, L, M, N, P, Q, R, S, T, U, V, W, X, Y, Z = sp.symbols(
-    "A B C D F G H I J K L M N P Q R T U V W X Y Z", real=True
+    "A B C D F G H I J K L M N P Q R S T U V W X Y Z", real=True
 )
 alpha, beta, gamma, delta, epsilon, theta, phi, psi, omega, lam, mu, rho, sigma, tau = sp.symbols(
     "alpha beta gamma delta epsilon theta phi psi omega lam mu rho sigma tau", real=True
@@ -357,18 +343,22 @@ def _line_num(k_id):
     digits = "".join(ch for ch in str(k_id) if ch.isdigit())
     return int(digits) if digits else 0
 
+def _unwrap_rhs(expr):
+    expr = sp.sympify(expr)
+    return expr.rhs if isinstance(expr, sp.Equality) else expr
+
 def _strip_abs(expr):
     return expr.replace(sp.Abs, lambda arg: arg)
 
 def _zero_extra_consts(expr, keep_names):
-    expr = sp.sympify(expr)
+    expr = _unwrap_rhs(expr)
     for sym in list(expr.free_symbols):
         if sym.name not in keep_names and sym.name in _CONST_NAMES:
             expr = expr.subs(sym, 0)
     return expr
 
 def _apply_subs(expr, subs_map):
-    expr = sp.sympify(expr)
+    expr = _unwrap_rhs(expr)
     by_name = {(sk.name if hasattr(sk, "name") else str(sk)): sv for sk, sv in subs_map.items()}
     replace_map = {sym: by_name[sym.name] for sym in expr.free_symbols if sym.name in by_name}
     return expr.subs(replace_map)
@@ -386,7 +376,7 @@ def _eval_real(expr, subs_map):
     return val.real
 
 def _pick_point_dicts(exprs, count=2):
-    sym_names = sorted({sym.name for e in exprs for sym in sp.sympify(e).free_symbols})
+    sym_names = sorted({sym.name for e in exprs for sym in _unwrap_rhs(e).free_symbols})
     if not sym_names:
         return [{}]
     pools = [
@@ -408,7 +398,7 @@ def _pick_point_dicts(exprs, count=2):
         subs_map = {name: pool[i % len(pool)] + 0.03 * (i // len(pool)) for i, name in enumerate(sym_names)}
         try:
             for e in exprs:
-                _eval_real(sp.sympify(e), subs_map)
+                _eval_real(_unwrap_rhs(e), subs_map)
             valid.append(subs_map)
             if len(valid) >= count:
                 break
@@ -462,7 +452,7 @@ def _apply_integral_subs(expr, kind, var, subs_map):
     return _apply_subs(base_u, by_name) * _diff_by_name(sub_expr, var), True
 
 def verify_integral(integrand, steps, var=x, subs=None):
-    target = sp.sympify(integrand)
+    target = _unwrap_rhs(integrand)
     var_name = var.name if hasattr(var, "name") else str(var)
     keep_names = {sym.name for sym in target.free_symbols} | {var_name}
     pts = _pick_point_dicts([target])
@@ -504,14 +494,14 @@ def verify_integral(integrand, steps, var=x, subs=None):
             print(f"Line [{k_id}]: SKIP ({e})")
 
 def verify_derivative(original_expr, steps, var=x):
-    orig = _strip_abs(sp.sympify(original_expr))
+    orig = _strip_abs(_unwrap_rhs(original_expr))
     target = _diff_by_name(orig, var)
     filtered, seen_deriv = {}, False
     for k_id in sorted(steps, key=_line_num):
         raw_expr = steps[k_id][1] if (isinstance(steps[k_id], tuple) and len(steps[k_id]) == 2) else steps[k_id]
         if not seen_deriv:
             try:
-                if _same_expr(sp.sympify(raw_expr), orig):
+                if _same_expr(_unwrap_rhs(raw_expr), orig):
                     print(f"Line [{k_id}]: MATCH (function setup)")
                     continue
             except Exception:
@@ -521,12 +511,12 @@ def verify_derivative(original_expr, steps, var=x):
     verify_equiv(target, filtered)
 
 def verify_equiv(target_expr, steps, var=None):
-    target = sp.sympify(target_expr)
+    target = _unwrap_rhs(target_expr)
     prev_k, prev_expr = 1, target
     for k_id in sorted(steps, key=_line_num):
         raw_expr = steps[k_id][1] if (isinstance(steps[k_id], tuple) and len(steps[k_id]) == 2) else steps[k_id]
         try:
-            expr = sp.sympify(raw_expr)
+            expr = _unwrap_rhs(raw_expr)
             step_pts = _pick_point_dicts([target, expr])
             if not step_pts:
                 raise ValueError("no valid real test point")
@@ -652,7 +642,8 @@ _W_LOCALS = {
 _W_CHAR_MAP = str.maketrans({"π": "pi", "√": "sqrt", "×": "*", "÷": "/", "−": "-", "²": "^2", "³": "^3"})
 _W_RE_WS = re.compile(r"\s+")
 _W_RE_TRAILING_C = re.compile(r"\+\s*c\s*$", re.IGNORECASE)
-_W_RE_LATEX_FRAC = re.compile(r"\\frac\s*\{([^{}]+)\}\s*\{([^{}]+)\}")
+_W_RE_LATEX_FRAC = re.compile(r"\\(?:d|t)?frac\s*\{([^{}]+)\}\s*\{([^{}]+)\}")
+_W_RE_LATEX_SQRT = re.compile(r"\\sqrt\s*\{([^{}]+)\}")
 _W_RE_LATEX_FUNC = re.compile(r"\\(ln|log|sqrt|sin|cos|tan|cot|sec|csc|exp|arcsin|arccos|arctan|arccot)")
 _W_RE_INV_TRIG_PAREN = re.compile(r"\b(sin|cos|tan|cot|sec|csc)\s*\^\s*\(?-1\)?\s*\(", re.IGNORECASE)
 _W_RE_INV_TRIG_ARG = re.compile(r"\b(sin|cos|tan|cot|sec|csc)\s*\^\s*\(?-1\)?\s+([a-zA-Z0-9_.]+)", re.IGNORECASE)
@@ -661,8 +652,23 @@ _W_RE_SCI_NUM = re.compile(r"^\s*([+-]?\d+(?:\.\d+)?(?:[eE][+-]?\d+|(?:\s*[*×x]
 
 def _w_clean_math(expr_str):
     s = _W_RE_TRAILING_C.sub("", expr_str.strip()).translate(_W_CHAR_MAP)
-    s = s.replace("$", "").replace("\\left", "").replace("\\right", "").replace("\\cdot", "*").replace("{", "(").replace("}", ")")
-    s = _W_RE_LATEX_FRAC.sub(r"((\1)/(\2))", s)
+    s = (
+        s.replace("$", "")
+        .replace("\\left", "")
+        .replace("\\right", "")
+        .replace("\\cdot", "*")
+        .replace("\\times", "*")
+        .replace("\\div", "/")
+        .replace("\\pi", "pi")
+        .replace("\\,", "")
+    )
+    for _ in range(3):
+        prev = s
+        s = _W_RE_LATEX_FRAC.sub(r"((\1)/(\2))", s)
+        s = _W_RE_LATEX_SQRT.sub(r"sqrt(\1)", s)
+        if s == prev:
+            break
+    s = s.replace("{", "(").replace("}", ")")
     s = _W_RE_LATEX_FUNC.sub(r"\1", s)
     s = _W_RE_INV_TRIG_PAREN.sub(lambda m: f"a{m.group(1)}(", s)
     s = _W_RE_INV_TRIG_ARG.sub(lambda m: f"a{m.group(1)}({m.group(2)})", s)
@@ -837,7 +843,10 @@ class _SympyWorker:
                     resp = self._exchange_locked({"mode": "ping"}, timeout=8.0)
                     if resp and resp.get("ok"):
                         self._warm = True
-                print("--> SymPy worker pre-warmed and ready.")
+                if self._warm:
+                    print("--> SymPy worker pre-warmed and ready.")
+                else:
+                    print("--> SymPy worker failed to pre-warm.")
             except Exception as e:
                 print("--> SymPy pre-warm note:", e)
 
@@ -860,6 +869,8 @@ class _SympyWorker:
                 return {"_timeout": True}
             line = proc.stdout.readline()
             if not line:
+                exit_code = proc.poll()
+                print(f"--> SymPy worker closed unexpectedly (exit_code={exit_code}); recycling.")
                 self._kill_locked()
                 return None
             if payload.get("mode") != "ping":
@@ -904,6 +915,7 @@ _sympy_worker = _SympyWorker()
 _http_client: Optional[httpx.AsyncClient] = None
 _TABLE_COLS: Dict[str, Set[str]] = {}
 _MODEL_COOLDOWN_UNTIL: Dict[str, float] = {}
+_DISABLED_MODELS: Set[str] = set()
 _ANALYSIS_CACHE: "OrderedDict[Tuple[str, str], Tuple[Optional[list], str, str]]" = OrderedDict()
 _CHECK_LOCK = asyncio.Semaphore(1)
 
@@ -1053,25 +1065,6 @@ def _split_data_uri(b64_img: str) -> Tuple[str, str]:
     return "image/jpeg", b64_img
 
 
-<<<<<<< HEAD
-def _build_gemini_generation_config(
-    model_name: str,
-    *,
-    max_tokens: int,
-    json_mode: bool,
-    thinking_level: str,
-    has_images: bool,
-) -> dict:
-    low_name = model_name.lower()
-    lvl = (thinking_level or "LOW").upper()
-
-    if lvl == "HIGH":
-        out_tokens = max(max_tokens, 16384)
-    elif lvl == "MEDIUM":
-=======
-_DISABLED_MODELS: Set[str] = set()
-
-
 def _resolve_thinking_level(model_name: str, requested_level: str, stage_label: str) -> str:
     low_name = model_name.lower()
     lvl = (requested_level or "LOW").lower()
@@ -1106,18 +1099,13 @@ def _build_gemini_generation_config(
     if lvl == "high":
         out_tokens = max(max_tokens, 16384)
     elif lvl == "medium":
->>>>>>> e37d1ca (Fix Gemini free-tier cascade, timeouts, and cooldown handling)
         out_tokens = max(max_tokens, 8192)
     else:
         out_tokens = max(max_tokens, 4096)
 
     gen_cfg: dict = {"maxOutputTokens": out_tokens}
 
-<<<<<<< HEAD
-    if lvl == "LOW":
-=======
     if lvl in ("minimal", "low"):
->>>>>>> e37d1ca (Fix Gemini free-tier cascade, timeouts, and cooldown handling)
         gen_cfg["temperature"] = 0.15
 
     if json_mode:
@@ -1127,18 +1115,10 @@ def _build_gemini_generation_config(
         gen_cfg["mediaResolution"] = "MEDIA_RESOLUTION_HIGH"
 
     if "gemini-2.5" in low_name:
-<<<<<<< HEAD
-        budget_map = {"LOW": 1024, "MEDIUM": 4096, "HIGH": 8192}
-        gen_cfg["thinkingConfig"] = {"thinkingBudget": budget_map.get(lvl, 2048)}
-    elif "gemini-3" in low_name or "gemini-4" in low_name:
-        level_map = {"LOW": "LOW", "MEDIUM": "MEDIUM", "HIGH": "HIGH"}
-        gen_cfg["thinkingConfig"] = {"thinkingLevel": level_map.get(lvl, "LOW")}
-=======
         budget_map = {"minimal": 0, "low": 1024, "medium": 4096, "high": 8192}
         gen_cfg["thinkingConfig"] = {"thinkingBudget": budget_map.get(lvl, 1024)}
     elif "gemini-3" in low_name or "gemini-4" in low_name:
         gen_cfg["thinkingConfig"] = {"thinkingLevel": lvl}
->>>>>>> e37d1ca (Fix Gemini free-tier cascade, timeouts, and cooldown handling)
 
     return gen_cfg
 
@@ -1210,25 +1190,17 @@ async def _llm_chat(
         "Accept": "application/json",
     }
 
-    lvl = (thinking_level or "LOW").upper()
     last_status, last_text = 500, ""
     t0 = time.monotonic()
 
     for m_idx, model_name in enumerate(models_to_try):
         url = f"{GEMINI_BASE_URL}/models/{model_name}:generateContent"
-<<<<<<< HEAD
-=======
         eff_lvl = _resolve_thinking_level(model_name, thinking_level, stage_label)
->>>>>>> e37d1ca (Fix Gemini free-tier cascade, timeouts, and cooldown handling)
         gen_cfg = _build_gemini_generation_config(
             model_name,
             max_tokens=max_tokens,
             json_mode=json_mode,
-<<<<<<< HEAD
-            thinking_level=lvl,
-=======
             thinking_level=eff_lvl,
->>>>>>> e37d1ca (Fix Gemini free-tier cascade, timeouts, and cooldown handling)
             has_images=bool(images),
         )
         payload: dict = {
@@ -1239,11 +1211,7 @@ async def _llm_chat(
             payload["systemInstruction"] = {"parts": [{"text": system_prompt}]}
 
         has_fallback_left = m_idx < len(models_to_try) - 1
-<<<<<<< HEAD
-        req_timeout = (45.0 if lvl == "HIGH" else 30.0) if has_fallback_left else 95.0
-=======
         req_timeout = 85.0 if eff_lvl in ("medium", "high") else 60.0
->>>>>>> e37d1ca (Fix Gemini free-tier cascade, timeouts, and cooldown handling)
 
         for attempt in range(2):
             try:
@@ -1253,7 +1221,6 @@ async def _llm_chat(
             except httpx.HTTPError as net_err:
                 err_name = type(net_err).__name__
                 last_status, last_text = 503, f"{err_name}: {net_err}"
-                # If a deeper thinking call timed out, drop to low thinking once before failing over
                 if (
                     isinstance(net_err, httpx.TimeoutException)
                     and attempt == 0
@@ -1261,7 +1228,10 @@ async def _llm_chat(
                     and "thinkingConfig" in payload["generationConfig"]
                 ):
                     eff_lvl = "low"
-                    payload["generationConfig"]["thinkingConfig"] = {"thinkingLevel": "low"}
+                    if "gemini-2.5" in model_name.lower():
+                        payload["generationConfig"]["thinkingConfig"] = {"thinkingBudget": 1024}
+                    else:
+                        payload["generationConfig"]["thinkingConfig"] = {"thinkingLevel": "low"}
                     req_timeout = 60.0
                     print(f"--> {stage_label} ({model_name}) {err_name}; retrying once at low thinking...")
                     continue
@@ -1277,11 +1247,7 @@ async def _llm_chat(
                 dt = time.monotonic() - t0
                 usage = data.get("usageMetadata") or {}
                 print(
-<<<<<<< HEAD
-                    f"--> {stage_label} ({model_name}) {dt:.2f}s | "
-=======
                     f"--> {stage_label} ({model_name}, think={eff_lvl}) {dt:.2f}s | "
->>>>>>> e37d1ca (Fix Gemini free-tier cascade, timeouts, and cooldown handling)
                     f"in={usage.get('promptTokenCount', 0)} "
                     f"out={usage.get('candidatesTokenCount', 0)} "
                     f"think={usage.get('thoughtsTokenCount', 0)}"
@@ -1321,14 +1287,7 @@ async def _llm_chat(
                 if "mediaresolution" in low_err and "mediaResolution" in payload["generationConfig"]:
                     payload["generationConfig"].pop("mediaResolution", None)
                     stripped = True
-<<<<<<< HEAD
-                if (
-                    "thinking" in low_err
-                    and "thinkingConfig" in payload["generationConfig"]
-                ):
-=======
                 if "thinking" in low_err and "thinkingConfig" in payload["generationConfig"]:
->>>>>>> e37d1ca (Fix Gemini free-tier cascade, timeouts, and cooldown handling)
                     payload["generationConfig"].pop("thinkingConfig", None)
                     stripped = True
                 if not stripped and (
@@ -1342,15 +1301,9 @@ async def _llm_chat(
                     continue
 
             if resp.status_code in (403, 404):
-<<<<<<< HEAD
-                _MODEL_COOLDOWN_UNTIL[model_name] = time.monotonic() + 3600.0
-                if has_fallback_left:
-                    print(f"--> {stage_label} ({model_name}) HTTP {resp.status_code}; cooling down 1h & failing over...")
-=======
                 _DISABLED_MODELS.add(model_name)
                 if has_fallback_left:
                     print(f"--> {stage_label} ({model_name}) HTTP {resp.status_code}; disabling & failing over...")
->>>>>>> e37d1ca (Fix Gemini free-tier cascade, timeouts, and cooldown handling)
                     break
                 raise HTTPException(
                     status_code=resp.status_code,
@@ -1363,14 +1316,6 @@ async def _llm_chat(
                     or "not available on the free tier" in low_err
                     or "free_tier" in low_err
                 )
-<<<<<<< HEAD
-                cooldown_s = 3600.0 if is_tier_zero else 60.0
-                _MODEL_COOLDOWN_UNTIL[model_name] = time.monotonic() + cooldown_s
-                if has_fallback_left:
-                    reason = "paid-tier only" if is_tier_zero else "429 rate limit"
-                    print(f"--> {stage_label} ({model_name}) {reason}; instant failover...")
-                    break
-=======
                 if is_tier_zero:
                     _DISABLED_MODELS.add(model_name)
                     print(f"--> {stage_label} ({model_name}) paid-tier only; permanently disabling & skipping...")
@@ -1379,18 +1324,13 @@ async def _llm_chat(
                 if has_fallback_left:
                     print(f"--> {stage_label} ({model_name}) 429 rate limit; instant failover...")
                     break
->>>>>>> e37d1ca (Fix Gemini free-tier cascade, timeouts, and cooldown handling)
                 wait_s = 2.5 * (attempt + 1)
                 print(f"--> {stage_label} ({model_name}) 429; retrying in {wait_s:.1f}s...")
                 await asyncio.sleep(wait_s)
                 continue
 
             if resp.status_code in (500, 502, 503, 504):
-<<<<<<< HEAD
-                _MODEL_COOLDOWN_UNTIL[model_name] = time.monotonic() + 90.0
-=======
                 _MODEL_COOLDOWN_UNTIL[model_name] = time.monotonic() + 45.0
->>>>>>> e37d1ca (Fix Gemini free-tier cascade, timeouts, and cooldown handling)
                 if has_fallback_left:
                     print(f"--> {stage_label} ({model_name}) HTTP {resp.status_code}; cooling down 45s & failing over...")
                     break
@@ -1407,9 +1347,28 @@ async def _llm_chat(
         )
     return ""
 
+
+def _enhance_for_ocr(
+    src_img: Image.Image,
+    *,
+    cutoff: float = 0.5,
+    radius: float = 1.4,
+    percent: int = 135,
+    threshold: int = 3,
+) -> Image.Image:
+    contrasted = ImageOps.autocontrast(src_img, cutoff=cutoff)
+    try:
+        return contrasted.filter(
+            ImageFilter.UnsharpMask(radius=radius, percent=percent, threshold=threshold)
+        )
+    finally:
+        if contrasted is not src_img:
+            contrasted.close()
+
+
 def _make_ruler_overlay_b64(orig_img: Image.Image) -> str:
-    """Overlay crisp 0..1000 blue Y-ruler and orange X-ruler ticks directly on a copy
-    of the image so the VLM reads exact [ymin, xmin, ymax, xmax] off the ruler.
+    """Overlay crisp 0..1000 blue Y-ruler and orange X-ruler ticks on all four edges
+    so the VLM reads exact [ymin, xmin, ymax, xmax] directly off the ruler.
     """
     base = orig_img.copy()
     if max(base.size) > MAX_AI_IMAGE_DIM:
@@ -1419,36 +1378,40 @@ def _make_ruler_overlay_b64(orig_img: Image.Image) -> str:
     overlay = Image.new("RGBA", (w, h), (0, 0, 0, 0))
     draw = ImageDraw.Draw(overlay)
     try:
-        font = ImageFont.load_default(size=max(13, round(min(w, h) * 0.017)))
+        font = ImageFont.load_default(size=max(14, round(min(w, h) * 0.017)))
     except TypeError:
         font = ImageFont.load_default()
 
     for y_val in range(50, 1000, 50):
         py = round(y_val * h / 1000)
         is_major = y_val % 100 == 0
-        draw.line([(0, py), (w, py)], fill=(0, 120, 255, 65 if is_major else 35), width=1)
+        draw.line([(0, py), (w, py)], fill=(0, 120, 255, 70 if is_major else 38), width=1)
         lbl = str(y_val)
         tb = draw.textbbox((0, 0), lbl, font=font)
         tw, th = tb[2] - tb[0], tb[3] - tb[1]
-        draw.rectangle([2, max(0, py - th // 2 - 1), tw + 6, min(h, py + th // 2 + 2)], fill=(255, 255, 255, 215))
-        draw.text((4, max(0, py - th // 2 - 1)), lbl, fill=(0, 80, 200, 255), font=font)
-        if is_major:
-            rx = w - tw - 6
-            draw.rectangle([rx - 2, max(0, py - th // 2 - 1), w - 2, min(h, py + th // 2 + 2)], fill=(255, 255, 255, 215))
-            draw.text((rx, max(0, py - th // 2 - 1)), lbl, fill=(0, 80, 200, 255), font=font)
+        y_top, y_bot = max(0, py - th // 2 - 1), min(h, py + th // 2 + 2)
+        draw.rectangle([2, y_top, tw + 6, y_bot], fill=(255, 255, 255, 220))
+        draw.text((4, y_top), lbl, fill=(0, 80, 200, 255), font=font)
+        rx = w - tw - 6
+        draw.rectangle([rx - 2, y_top, w - 2, y_bot], fill=(255, 255, 255, 220))
+        draw.text((rx, y_top), lbl, fill=(0, 80, 200, 255), font=font)
 
     for x_val in range(100, 1000, 100):
         px = round(x_val * w / 1000)
-        draw.line([(px, 0), (px, h)], fill=(220, 60, 0, 40), width=1)
+        draw.line([(px, 0), (px, h)], fill=(220, 60, 0, 42), width=1)
         lbl = str(x_val)
         tb = draw.textbbox((0, 0), lbl, font=font)
         tw, th = tb[2] - tb[0], tb[3] - tb[1]
-        draw.rectangle([max(0, px - tw // 2 - 2), 2, min(w, px + tw // 2 + 2), th + 5], fill=(255, 255, 255, 215))
+        x_l, x_r = max(0, px - tw // 2 - 2), min(w, px + tw // 2 + 2)
+        draw.rectangle([x_l, 2, x_r, th + 5], fill=(255, 255, 255, 220))
         draw.text((max(0, px - tw // 2), 2), lbl, fill=(190, 40, 0, 255), font=font)
+        by = max(0, h - th - 5)
+        draw.rectangle([x_l, by, x_r, h - 2], fill=(255, 255, 255, 220))
+        draw.text((max(0, px - tw // 2), by), lbl, fill=(190, 40, 0, 255), font=font)
 
     out = Image.alpha_composite(rgba, overlay).convert("RGB")
     buf = io.BytesIO()
-    out.save(buf, format="JPEG", quality=86)
+    out.save(buf, format="JPEG", quality=88, subsampling=0)
     b64 = base64.b64encode(buf.getvalue()).decode("utf-8")
     base.close()
     rgba.close()
@@ -1469,7 +1432,7 @@ def _parse_located_bbox(raw_text: str) -> Optional[List[int]]:
     ymin, xmin, ymax, xmax = [max(0, min(1000, round(v * scale))) for v in vals]
     if ymax <= ymin or xmax <= xmin:
         return None
-    if (ymax - ymin) < 10 or (ymax - ymin) > 320 or (xmax - xmin) < 25:
+    if (ymax - ymin) < 6 or (ymax - ymin) > 340 or (xmax - xmin) < 20:
         return None
     return [
         max(0, ymin - 4),
@@ -1520,16 +1483,18 @@ def _crop_bbox_images(orig_img: Image.Image, bbox: List[int]) -> List[str]:
     y1, y2 = round(ymin * h / 1000), round(ymax * h / 1000)
     x1, x2 = round(xmin * w / 1000), round(xmax * w / 1000)
 
-    pad_y = max(18, round((y2 - y1) * 0.30))
-    pad_x = max(28, round(w * 0.04))
-    crop = orig_img.crop((max(0, x1 - pad_x), max(0, y1 - pad_y), min(w, x2 + pad_x), min(h, y2 + pad_y)))
-    crop = ImageOps.autocontrast(crop, cutoff=1)
-    crop = ImageEnhance.Sharpness(crop).enhance(1.4)
+    pad_y = max(20, round((y2 - y1) * 0.36))
+    pad_x = max(32, round(w * 0.045))
+    raw_crop = orig_img.crop((max(0, x1 - pad_x), max(0, y1 - pad_y), min(w, x2 + pad_x), min(h, y2 + pad_y)))
+    crop = _enhance_for_ocr(raw_crop, cutoff=0.5, radius=1.2, percent=140, threshold=2)
+    raw_crop.close()
 
     cw, ch = crop.size
-    if ch < 160:
-        scale = min(2.4, 165 / max(1, ch))
-        crop = crop.resize((round(cw * scale), round(ch * scale)), _RESAMPLE_LANCZOS)
+    if ch < 220:
+        scale = min(2.6, 230 / max(1, ch))
+        resized = crop.resize((round(cw * scale), round(ch * scale)), _RESAMPLE_LANCZOS)
+        crop.close()
+        crop = resized
         cw, ch = crop.size
 
     if cw > ch * 6.5:
@@ -1541,14 +1506,18 @@ def _crop_bbox_images(orig_img: Image.Image, bbox: List[int]) -> List[str]:
     out = []
     for part in parts:
         if part.width > MAX_ZOOM_CROP_WIDTH:
-            part = part.resize(
+            scaled = part.resize(
                 (MAX_ZOOM_CROP_WIDTH, max(1, round(part.height * (MAX_ZOOM_CROP_WIDTH / part.width)))),
                 _RESAMPLE_LANCZOS,
             )
+            if part is not crop:
+                part.close()
+            part = scaled
         buf = io.BytesIO()
-        part.save(buf, format="JPEG", quality=90)
+        part.save(buf, format="JPEG", quality=92, subsampling=0)
         out.append(base64.b64encode(buf.getvalue()).decode("utf-8"))
-        part.close()
+        if part is not crop:
+            part.close()
     crop.close()
     return out
 
@@ -2426,6 +2395,10 @@ def _fallback_solvable_drill(subject: str, idx: int) -> dict:
     )
 
 
+def _clean_plain_answer(ans: str) -> str:
+    return ans.strip().strip("$").strip()
+
+
 def _sanitize_practice_problems(raw_problems, subject: str = "Mathematics") -> list:
     if not isinstance(raw_problems, list):
         return [_fallback_solvable_drill(subject, 0), _fallback_solvable_drill(subject, 1)]
@@ -2439,8 +2412,8 @@ def _sanitize_practice_problems(raw_problems, subject: str = "Mathematics") -> l
             "question": format_readable_math(str(p.get("question") or "").strip()),
             "answer_format_hint": format_readable_math(str(p.get("answer_format_hint") or "expression").strip()),
             "hint": format_readable_math(str(p.get("hint") or "Double-check your steps and try again.").strip()),
-            "expected_answer": str(p.get("expected_answer") or "").strip(),
-            "accepted_answers": [str(a).strip() for a in (p.get("accepted_answers") or []) if str(a).strip()],
+            "expected_answer": _clean_plain_answer(str(p.get("expected_answer") or "")),
+            "accepted_answers": [_clean_plain_answer(str(a)) for a in (p.get("accepted_answers") or []) if _clean_plain_answer(str(a))],
         })
     while len(out) < 2:
         out.append(_fallback_solvable_drill(subject, len(out)))
@@ -2516,13 +2489,14 @@ def _prepare_upload(raw_bytes: bytes, session_id: str, orig_filename: str = "", 
     ai_img = img.copy()
     if max(ai_img.size) > MAX_AI_IMAGE_DIM:
         ai_img.thumbnail((MAX_AI_IMAGE_DIM, MAX_AI_IMAGE_DIM), _RESAMPLE_LANCZOS)
-    ai_img = ImageEnhance.Sharpness(ImageOps.autocontrast(ai_img, cutoff=1)).enhance(1.3)
+    enhanced = _enhance_for_ocr(ai_img, cutoff=0.5, radius=1.4, percent=135, threshold=3)
+    ai_img.close()
     try:
         ai_buf = io.BytesIO()
-        ai_img.save(ai_buf, format="JPEG", quality=88)
+        enhanced.save(ai_buf, format="JPEG", quality=90, subsampling=0)
         b64 = base64.b64encode(ai_buf.getvalue()).decode("utf-8")
     finally:
-        ai_img.close()
+        enhanced.close()
     return img, filename, b64
 
 
