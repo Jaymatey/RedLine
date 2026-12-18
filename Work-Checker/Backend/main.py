@@ -25,7 +25,7 @@ import httpx
 from fastapi import FastAPI, File, Form, HTTPException, Response, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
-from PIL import Image, ImageDraw, ImageEnhance, ImageFile, ImageFont, ImageOps
+from PIL import Image, ImageChops, ImageDraw, ImageEnhance, ImageFile, ImageFilter, ImageFont, ImageOps
 from pydantic import BaseModel
 
 from db import get_conn, init_db
@@ -93,7 +93,7 @@ ALLOWED_ORIGINS = [
 # Memory & image guardrails tuned for Render Free (512 MB RAM, 0.1 vCPU)
 MAX_UPLOAD_BYTES = 10 * 1024 * 1024
 MAX_FULL_IMAGE_DIM = 1600
-PIPELINE_VERSION = "v4-zoomstrips-theory"
+PIPELINE_VERSION = "v5-dualvlm-flat-rubric"
 MAX_AI_IMAGE_DIM = 1024
 MAX_ZOOM_CROP_WIDTH = 860
 MAX_CACHE_ENTRIES = 6
@@ -202,8 +202,10 @@ Transcribe every logical problem statement and solution step cleanly in ONE comp
     - For handwritten code (Java/C++/Python), transcribe EVERY brace { and } faithfully—including stylized curly closing braces } written inline right after a semicolon (e.g. 'return; }' or 'ST[pt] = ele; }').
     - NEVER silently auto-correct a genuine mistake! Transcribe EXACTLY what the student wrote (wrong exponent, dropped sign, missing ^{-1}, wrong coefficient, wrong unit, wrong scientific fact, or off-by-one loop bound).
 
+FIRST emit a brief `"handwriting_profile"` (under 20 words) naming this writer's specific glyph quirks (e.g. open-top 4, looped 6, S-curved `}`, slanted `1`, cursive ligatures) so every subsequent line is calibrated to their exact handwriting.
+
 Output ONLY valid JSON:
-{"lines":[{"id":1,"text":"..."},{"id":2,"text":"..."}]}"""
+{"handwriting_profile":"...","lines":[{"id":1,"text":"..."},{"id":2,"text":"..."}]}"""
 
 LOCATE_LINE_PROMPT = """You are locating ONE specific handwritten or typed line on a STEM solution sheet that has a 0-1000 coordinate ruler grid overlaid on it:
 - BLUE horizontal gridlines and BLUE left/right edge numbers show Y (0 = top edge, 1000 = bottom edge).
@@ -300,8 +302,14 @@ CORE GRADING RULES (ZERO FALSE POSITIVES):
    - NO-SPOILER RULE: Neither the questions nor the hints may mention or reveal what went wrong on the student's uploaded sheet. Keep each hint under 18 words, nudging only the next step for THAT micro-drill.
    - CLEAN FORMATTING: Wrap math in single $...$ (NEVER $$...$$). Escape all backslashes properly in JSON. Never put a semicolon or colon right after the action verb (write "Simplify $...$", NOT "Simplify; $...$"). Use standard LaTeX ($\\sin^{-1}$, $\\cot^{-1}$) in prose, NEVER raw computer names like arcsin/arccot. Use PLAIN ASCII ONLY in expected_answer and accepted_answers (NEVER unicode × or superscripts like 10^{-3} inside expected_answer — write "1.256e-3 T" or "0.001256 T"). Keep answer_format_hint generic.
 
+6. REFERENCE RUBRIC (WHEN NO SYMPY LOG IS PRESENT):
+   - Always fill `"reference_rubric"` FIRST before deciding `"has_error"`:
+     * For Physics/Chemistry/Biology theory/conceptual sheets: list the 2-4 mandatory scientific facts/conditions required for a complete, accurate answer, then check every student line against that rubric.
+     * For Computer Science code: dry-run the edge cases (empty/underflow state, full/overflow state, loop start & end indices) step-by-step in `"reference_rubric"` before deciding `"has_error"`.
+     * When SymPy already verified the sheet, keep `"reference_rubric": ""`.
+
 JSON SCHEMA:
-{"has_error":bool,"error_line_transcription":str|null,"error_line_ids":[int],"subject":str,"topic":str,"error_tag":str|null,"error_display_name":str|null,"hidden_explanation":str|null,"practice_scratchpad":str,"practice_problems":[{"id":1,"question":str,"answer_format_hint":str,"hint":str,"expected_answer":str,"accepted_answers":[str]},{"id":2,"question":str,"answer_format_hint":str,"hint":str,"expected_answer":str,"accepted_answers":[str]}]}"""
+{"reference_rubric":str,"has_error":bool,"error_line_transcription":str|null,"error_line_ids":[int],"subject":str,"topic":str,"error_tag":str|null,"error_display_name":str|null,"hidden_explanation":str|null,"practice_scratchpad":str,"practice_problems":[{"id":1,"question":str,"answer_format_hint":str,"hint":str,"expected_answer":str,"accepted_answers":[str]},{"id":2,"question":str,"answer_format_hint":str,"hint":str,"expected_answer":str,"accepted_answers":[str]}]}"""
 
 DRILL_PROMPT = """You are a precise STEM and Computer Science tutor. Generate EXACTLY TWO fresh, short, single-line, ATOMIC micro-drills (under 15 words each, NO newlines; hint under 18 words) isolating ONLY the specific weak error pattern—NOT long multi-step textbook problems.
 Keep each expected_answer short and easy to type (a number, simplified fraction, scientific notation, or single short algebraic term). NEVER write "Prove...", "Show that...", or open-ended questions—each problem MUST have a concrete, typeable answer.
@@ -1140,6 +1148,7 @@ async def _llm_chat(
     stage_label: str = "NVIDIA NIM",
     raise_on_error: bool = False,
     prefer_strong_vl: bool = False,
+    preferred_model: Optional[str] = None,
 ) -> str:
     api_key = NVIDIA_API_KEY or os.getenv("NVIDIA_API_KEY", "").strip()
     if not api_key:
@@ -1153,10 +1162,15 @@ async def _llm_chat(
         messages.append({"role": "system", "content": system_prompt})
 
     if images:
-        ordered = (
+        base_vision = (
             [m for m in dict.fromkeys((NVIDIA_TEXT_MODEL, NVIDIA_VISION_MODEL, NVIDIA_VISION_FALLBACK)) if m]
             if prefer_strong_vl
             else list(NVIDIA_VISION_CASCADE)
+        )
+        ordered = (
+            [preferred_model] + [m for m in base_vision if m != preferred_model]
+            if preferred_model
+            else base_vision
         )
         content_parts: List[dict] = [{"type": "text", "text": user_content}]
         for b64_img in images:
@@ -1296,6 +1310,42 @@ async def _llm_chat(
 # ---------------------------------------------------------------------------
 # Precision Ruler-Grid Line Localization (eliminates VLM spatial drift forever)
 # ---------------------------------------------------------------------------
+def _enhance_handwriting_for_ai(img: Image.Image) -> Image.Image:
+    """Pure-Pillow illumination flattening + reverse-page bleed-through suppression.
+    Zero extra dependencies (no numpy/opencv), ~80-110ms, memory-safe for Render 512MB.
+    - Flattens uneven phone lighting/shadows via wide downscaled background subtraction.
+    - Suppresses faint reverse-page ghost ink & paper noise while keeping dark foreground
+      ink, thin exponents, minus signs, decimal dots, and colored pen marks razor-sharp.
+    """
+    w, h = img.size
+    small = img.resize((max(16, w // 4), max(16, h // 4)), Image.Resampling.BILINEAR)
+    bg_small = small.filter(ImageFilter.GaussianBlur(radius=max(6, min(small.size) // 24)))
+    bg = bg_small.resize((w, h), Image.Resampling.BILINEAR)
+    small.close()
+    bg_small.close()
+
+    ink_darkness = ImageChops.subtract(bg, img)
+    bg.close()
+    flat = ImageOps.invert(ink_darkness)
+    ink_darkness.close()
+
+    lut = [
+        0 if v <= 20 else (255 if v >= 230 else round((v - 20) * 255 / 210))
+        for v in range(256)
+    ] * 3
+    cleaned = flat.point(lut)
+    flat.close()
+
+    orig_crisp = ImageOps.autocontrast(img, cutoff=1)
+    blended = Image.blend(orig_crisp, cleaned, alpha=0.72)
+    orig_crisp.close()
+    cleaned.close()
+
+    out = ImageEnhance.Sharpness(blended).enhance(1.35)
+    blended.close()
+    return out
+
+
 def _make_zoomed_page_strips(orig_img: Optional[Image.Image], max_strip_w: int = 1024) -> List[str]:
     """Split a tall/dense page into 2-3 overlapping high-resolution zoomed horizontal strips
     so Stage 1 deciphers EVERY line at ~2.5x-3x pixel clarity in a single vision call."""
@@ -1318,7 +1368,7 @@ def _make_zoomed_page_strips(orig_img: Optional[Image.Image], max_strip_w: int =
                 (max_strip_w, max(1, round(crop.height * (max_strip_w / crop.width)))),
                 _RESAMPLE_LANCZOS,
             )
-        crop = ImageEnhance.Sharpness(ImageOps.autocontrast(crop, cutoff=1)).enhance(1.35)
+        enh_crop = _enhance_handwriting_for_ai(crop); crop.close(); crop = enh_crop
         buf = io.BytesIO()
         crop.save(buf, format="JPEG", quality=84)
         strips.append(base64.b64encode(buf.getvalue()).decode("utf-8"))
@@ -1446,8 +1496,9 @@ def _crop_bbox_images(orig_img: Image.Image, bbox: List[int]) -> List[str]:
     pad_y = max(12, round((y2 - y1) * 0.22))
     pad_x = max(28, round(w * 0.04))
     crop = orig_img.crop((max(0, x1 - pad_x), max(0, y1 - pad_y), min(w, x2 + pad_x), min(h, y2 + pad_y)))
-    crop = ImageOps.autocontrast(crop, cutoff=1)
-    crop = ImageEnhance.Sharpness(crop).enhance(1.4)
+    enh_crop = _enhance_handwriting_for_ai(crop)
+    crop.close()
+    crop = enh_crop
 
     cw, ch = crop.size
     if ch < 150:
@@ -1710,6 +1761,77 @@ def _parse_stage1_lines(raw_text: str) -> Tuple[str, list]:
     return transcription, parsed_entries
 
 
+_RE_CRIT_TOKENS = re.compile(
+    r"(?:10\^\{?[+-]?\d+\}?|\^\s*\{?-1\}?|<=|>=|==|!=|[<>]|\[[0-9a-zA-Z_+\-]+\]|\d+(?:\.\d+)?|[{}])"
+)
+
+
+def _extract_handwriting_profile(raw_text: str) -> str:
+    obj = _try_parse_json_with_key(raw_text, "handwriting_profile")
+    if obj is None and raw_text:
+        for suffix in ("}", "]}", '"}]}'):
+            obj = _try_parse_json_with_key(raw_text.rstrip() + suffix, "handwriting_profile")
+            if obj is not None:
+                break
+    return str((obj or {}).get("handwriting_profile") or "").strip()[:180]
+
+
+def _critical_sig(text: str) -> List[str]:
+    """Extract high-impact mathematical/code tokens (numbers, exponents, inverse ^-1,
+    array brackets, comparison operators, braces) for Dual-VLM consensus diffing."""
+    norm = (
+        text.replace("−", "-")
+        .replace("²", "^2")
+        .replace("³", "^3")
+        .replace("⁻¹", "^{-1}")
+        .replace("×", "*")
+    )
+    return _RE_CRIT_TOKENS.findall(norm)
+
+
+def _find_consensus_disagreements(lines_a: list, lines_b: list, max_lines: int = 2) -> List[int]:
+    """Compare transcripts from two independent VLMs (Qwen4-35B vs Nemotron-120B) and return
+    up to `max_lines` line IDs (from `lines_a`) where they disagree on critical tokens
+    (numbers, exponents, array sizes, comparison operators, or closing braces).
+    Prioritizes Line [1] and early declaration/setup lines [2..5] because silent misreads
+    there cascade through the entire solution."""
+    if not lines_a or not lines_b:
+        return []
+    b_texts = [str(e.get("text") or "") for e in lines_b]
+    b_norms = [_normalize_math_diff(t) for t in b_texts]
+    scored: List[Tuple[int, int]] = []
+
+    for idx_a, entry_a in enumerate(lines_a):
+        ln_id = int(entry_a["id"])
+        txt_a = str(entry_a.get("text") or "")
+        lo = max(0, idx_a - 2)
+        hi = min(len(b_texts), idx_a + 3)
+        norm_a = _normalize_math_diff(txt_a)
+        best_j, best_ratio = None, -1.0
+        for j in range(lo, hi):
+            r = difflib.SequenceMatcher(None, norm_a, b_norms[j]).ratio()
+            if r > best_ratio:
+                best_ratio, best_j = r, j
+        if best_j is None or best_ratio < 0.45:
+            continue
+        sig_a = _critical_sig(txt_a)
+        sig_b = _critical_sig(b_texts[best_j])
+        if not sig_a and not sig_b:
+            continue
+        if sig_a != sig_b:
+            prio = 0 if ln_id == 1 else (1 if ln_id <= 5 else 2)
+            scored.append((prio, ln_id))
+
+    scored.sort(key=lambda pair: (pair[0], pair[1]))
+    out: List[int] = []
+    for _, ln_id in scored:
+        if ln_id not in out:
+            out.append(ln_id)
+        if len(out) >= max_lines:
+            break
+    return out
+
+
 async def _run_stage15(
     client: httpx.AsyncClient,
     transcription: str,
@@ -1751,6 +1873,7 @@ async def _zoom_verify_single_line(
     bbox: Optional[List[int]],
     transcription: str,
     target_id: int,
+    handwriting_profile: str = "",
 ) -> Tuple[str, bool]:
     if orig_img is None or not bbox:
         return transcription, False
@@ -1765,11 +1888,12 @@ async def _zoom_verify_single_line(
         if len(crop_b64_list) == 2
         else ""
     )
+    hw_note = f"Writer's handwriting quirks: {handwriting_profile}\n" if handwriting_profile else ""
     zoom_user_msg = (
-        f"{split_note}Surrounding sheet context (for variable/symbol names only): "
+        f"{split_note}{hw_note}Surrounding sheet context (for variable/symbol names only): "
         f"{_build_notation_context(transcription, target_id)}\n"
         "Transcribe ONLY the single line shown in the zoomed image(s) verbatim from the actual ink strokes. "
-        "Inspect handwritten digits, powers of 10, exponents, signs, fractions, inverses ^{-1}, and units closely. "
+        "Inspect handwritten digits, powers of 10, exponents, signs, fractions, inverses ^{-1}, braces, and units closely. "
         "Output ONLY the single line."
     )
     zoomed_line = await _llm_chat(
@@ -1779,7 +1903,8 @@ async def _zoom_verify_single_line(
         images=crop_b64_list,
         max_tokens=1024,
         thinking_level="LOW",
-        stage_label="NVIDIA NIM Zoom",
+        stage_label="NVIDIA NIM Zoom (Cross-Model)",
+        prefer_strong_vl=True,
     )
     if not zoomed_line:
         return transcription, False
@@ -1850,7 +1975,7 @@ def _crop_context_band(orig_img: Image.Image, bbox: List[int]) -> Optional[str]:
     if y2 <= y1 or x2 <= x1:
         return None
     crop = orig_img.crop((x1, y1, x2, y2))
-    crop = ImageEnhance.Sharpness(ImageOps.autocontrast(crop, cutoff=1)).enhance(1.4)
+    enh_crop = _enhance_handwriting_for_ai(crop); crop.close(); crop = enh_crop
     if crop.width > MAX_ZOOM_CROP_WIDTH:
         crop = crop.resize(
             (MAX_ZOOM_CROP_WIDTH, max(1, round(crop.height * (MAX_ZOOM_CROP_WIDTH / crop.width)))),
@@ -1870,6 +1995,7 @@ async def _verify_claimed_error_visually(
     explanation: str,
     orig_img: Optional[Image.Image] = None,
     target_bbox: Optional[List[int]] = None,
+    handwriting_profile: str = "",
 ) -> Optional[dict]:
     """Visual guardrail for non-SymPy errors (CS code, Biology, Chemistry, conceptual sheets):
     verifies against both the full page and a high-res zoomed band around target_id that
@@ -1879,11 +2005,12 @@ async def _verify_claimed_error_visually(
         band_b64 = await asyncio.to_thread(_crop_context_band, orig_img, target_bbox)
         if band_b64:
             audit_images.append(band_b64)
+    hw_note = f"Writer's handwriting quirks: {handwriting_profile}\n\n" if handwriting_profile else ""
     raw = await _llm_chat(
         client,
         CLAIM_AUDIT_PROMPT,
         (
-            f"Current transcription:\n\n{transcription}\n\n"
+            f"{hw_note}Current transcription:\n\n{transcription}\n\n"
             f"Claimed error on Line [{target_id}]: {explanation}\n\n"
             f"Inspect the actual ink in the zoomed crop and full page for Line [{target_id}], its preceding line, and all earlier declaration/given lines it depends on. Output ONLY JSON."
         ),
@@ -1892,6 +2019,7 @@ async def _verify_claimed_error_visually(
         json_mode=True,
         thinking_level="LOW",
         stage_label=f"NVIDIA NIM Claim Audit [{target_id}]",
+        prefer_strong_vl=True,
     )
     parsed = _try_parse_json_with_key(raw, "error_confirmed")
     print("--> Visual Claim Audit result:", parsed)
@@ -2037,6 +2165,45 @@ def _has_valid_practice_pair(parsed: Optional[dict]) -> bool:
     return all(_is_solvable_problem(p) for p in probs[:2])
 
 
+def _validate_drills_with_sympy(parsed: Optional[dict]) -> bool:
+    """Fast local SymPy sanity-check on generated math/numeric practice drills (~30-50ms):
+    - Ensures every numeric/algebraic expected_answer parses cleanly in SymPy (so students
+      can never get locked out by a malformed answer key).
+    - Prunes any hallucinated inconsistent accepted_answers that don't match expected_answer.
+    - Leaves pure alphabetic theory/concept answers and code boolean expressions untouched."""
+    if not parsed or not parsed.get("has_error"):
+        return True
+    probs = parsed.get("practice_problems")
+    if not isinstance(probs, list) or len(probs) < 2:
+        return False
+    for p in probs[:2]:
+        if not _is_solvable_problem(p):
+            return False
+        exp_ans = str(p.get("expected_answer") or "").strip()
+        if not re.search(r"[0-9]", exp_ans) and not re.search(r"[+\-*/^]", exp_ans):
+            continue
+        if any(op in exp_ans for op in ("==", "!=", "<=", ">=", "<", ">", "&&", "||")):
+            continue
+        self_ok = _sympy_worker.grade_equiv(exp_ans, exp_ans)
+        if self_ok is False:
+            return False
+        raw_acc = p.get("accepted_answers") or []
+        if isinstance(raw_acc, list) and raw_acc and self_ok is True:
+            clean_acc = []
+            for a in raw_acc:
+                a_str = str(a).strip()
+                if not a_str:
+                    continue
+                if normalize_text(a_str) == normalize_text(exp_ans):
+                    clean_acc.append(a_str)
+                    continue
+                eq = _sympy_worker.grade_equiv(a_str, exp_ans)
+                if eq is not False:
+                    clean_acc.append(a_str)
+            p["accepted_answers"] = clean_acc
+    return True
+
+
 async def _run_stage2(
     client: httpx.AsyncClient,
     transcription: str,
@@ -2075,7 +2242,7 @@ async def _run_stage2(
             "(NEVER pick the given problem statement [1], and NEVER flag standard textbook approximations like pi=3.14 or g=9.8/10). "
             "If an error exists, generate 2 short ATOMIC micro-drills isolating ONLY the exact broken micro-step (NEVER clone the full main question from Line [1], NEVER 'prove'/'show that'). Output ONLY the final JSON."
         )
-        think_lvl = "MEDIUM"
+        think_lvl = "HIGH" if not verification_out else "MEDIUM"
 
     s2_images = [page_image_b64] if (page_image_b64 and not verification_out) else None
     content = await _llm_chat(
@@ -2091,8 +2258,13 @@ async def _run_stage2(
         prefer_strong_vl=bool(s2_images),
     )
     parsed = _try_parse_llm_json(content)
+    drills_ok = _has_valid_practice_pair(parsed)
+    if drills_ok and parsed and (confirmed_error_id is not None or bool(parsed.get("has_error"))):
+        drills_ok = await asyncio.to_thread(_validate_drills_with_sympy, parsed)
+        if drills_ok:
+            content = json.dumps(parsed)
     needs_retry = parsed is None or (
-        (confirmed_error_id is not None or bool(parsed.get("has_error"))) and not _has_valid_practice_pair(parsed)
+        (confirmed_error_id is not None or bool(parsed.get("has_error"))) and not drills_ok
     )
     if needs_retry:
         print("--> Stage 2 JSON incomplete or unsolvable drill; retrying once...")
@@ -2167,21 +2339,93 @@ async def call_cloud_llm(
         if zoom_strips
         else "Transcribe the complete problem statement as id=1 and every distinct mathematical, scientific, or code step top-to-bottom verbatim."
     )
-    print(f"--> Stage 1 sending overview + {len(zoom_strips)} high-res zoomed strip(s)...")
-    raw_s1 = await _llm_chat(
-        client,
-        STAGE1_TRANSCRIBE_PROMPT,
-        s1_prompt_msg,
-        images=s1_images,
-        max_tokens=4096,
-        json_mode=True,
-        thinking_level="HIGH",
-        stage_label="NVIDIA NIM Stage 1",
-        raise_on_error=True,
-    )
-    transcription, lines = _parse_stage1_lines(raw_s1)
+    print(f"--> Stage 1 Dual-VLM Consensus: overview + {len(zoom_strips)} high-res zoomed strip(s)...")
+    v_primary = NVIDIA_VISION_CASCADE[0]
+    v_secondary = NVIDIA_VISION_CASCADE[1] if len(NVIDIA_VISION_CASCADE) > 1 else None
+
+    if v_secondary:
+        raw_s1_a, raw_s1_b = await asyncio.gather(
+            _llm_chat(
+                client,
+                STAGE1_TRANSCRIBE_PROMPT,
+                s1_prompt_msg,
+                images=s1_images,
+                max_tokens=4096,
+                json_mode=True,
+                thinking_level="HIGH",
+                stage_label="NVIDIA NIM Stage 1A",
+                raise_on_error=False,
+                preferred_model=v_primary,
+            ),
+            _llm_chat(
+                client,
+                STAGE1_TRANSCRIBE_PROMPT,
+                s1_prompt_msg,
+                images=s1_images,
+                max_tokens=4096,
+                json_mode=True,
+                thinking_level="LOW",
+                stage_label="NVIDIA NIM Stage 1B",
+                raise_on_error=False,
+                preferred_model=v_secondary,
+            ),
+        )
+        if not raw_s1_a and not raw_s1_b:
+            raw_s1_a = await _llm_chat(
+                client,
+                STAGE1_TRANSCRIBE_PROMPT,
+                s1_prompt_msg,
+                images=s1_images,
+                max_tokens=4096,
+                json_mode=True,
+                thinking_level="HIGH",
+                stage_label="NVIDIA NIM Stage 1 retry",
+                raise_on_error=True,
+            )
+        t_a, lines_a = _parse_stage1_lines(raw_s1_a)
+        t_b, lines_b = _parse_stage1_lines(raw_s1_b)
+        if lines_a:
+            transcription, lines = t_a, lines_a
+            hw_profile = _extract_handwriting_profile(raw_s1_a) or _extract_handwriting_profile(raw_s1_b)
+        else:
+            transcription, lines = t_b, lines_b
+            hw_profile = _extract_handwriting_profile(raw_s1_b)
+            lines_a, lines_b = lines_b, []
+    else:
+        raw_s1_a = await _llm_chat(
+            client,
+            STAGE1_TRANSCRIBE_PROMPT,
+            s1_prompt_msg,
+            images=s1_images,
+            max_tokens=4096,
+            json_mode=True,
+            thinking_level="HIGH",
+            stage_label="NVIDIA NIM Stage 1",
+            raise_on_error=True,
+        )
+        transcription, lines = _parse_stage1_lines(raw_s1_a)
+        hw_profile = _extract_handwriting_profile(raw_s1_a)
+        lines_a, lines_b = lines, []
+
     complexity = _estimate_complexity(transcription)
+    if hw_profile:
+        print(f"--> Handwriting profile: {hw_profile}")
     print(f"--> Stage 1 detected {len(lines)} logical lines (complexity={complexity}):\n", transcription)
+
+    # Dual-VLM Disagreement Tie-Breaker: if Qwen4-35B and Nemotron-120B disagreed on any
+    # critical digit, exponent, array size, operator, or brace (max 2 lines), auto-zoom
+    # ONLY those disputed lines BEFORE SymPy/Stage 2 ever runs!
+    disputed_ids = _find_consensus_disagreements(lines_a, lines_b, max_lines=2)
+    if disputed_ids and orig_img is not None:
+        print(f"--> Dual-VLM Consensus disagreed on line(s) {disputed_ids}; running zoomed tie-breaker...")
+        for disp_id in disputed_ids:
+            disp_bbox = await _locate_cached(disp_id)
+            upd_t, chg = await _zoom_verify_single_line(
+                client, orig_img, disp_bbox, transcription, disp_id, handwriting_profile=hw_profile
+            )
+            if chg:
+                transcription = upd_t
+                print(f"--> Consensus tie-breaker refined Line [{disp_id}]: {_get_transcription_line(transcription, disp_id)}")
 
     # STAGE 1.5: Dedicated SymPy verification on the finalized [1]..[N] transcription
     verification_out = await _run_stage15(client, transcription)
@@ -2201,12 +2445,12 @@ async def call_cloud_llm(
         checked_zoom.add(bad_id)
 
         bad_bbox = await _locate_cached(bad_id)
-        updated, changed = await _zoom_verify_single_line(client, orig_img, bad_bbox, transcription, bad_id)
+        updated, changed = await _zoom_verify_single_line(client, orig_img, bad_bbox, transcription, bad_id, handwriting_profile=hw_profile)
         if not changed:
             if bad_id == 2 and not checked_line1_zoom:
                 checked_line1_zoom = True
                 bbox1 = await _locate_cached(1)
-                upd1, chg1 = await _zoom_verify_single_line(client, orig_img, bbox1, transcription, 1)
+                upd1, chg1 = await _zoom_verify_single_line(client, orig_img, bbox1, transcription, 1, handwriting_profile=hw_profile)
                 if chg1:
                     ver1 = await _run_stage15(client, upd1)
                     if ver1:
@@ -2271,7 +2515,7 @@ async def call_cloud_llm(
                 r1_bad = _find_first_mismatch_line(verification_out)
                 if r1_bad is not None:
                     r1_bbox = await _locate_cached(r1_bad)
-                    updated, changed = await _zoom_verify_single_line(client, orig_img, r1_bbox, transcription, r1_bad)
+                    updated, changed = await _zoom_verify_single_line(client, orig_img, r1_bbox, transcription, r1_bad, handwriting_profile=hw_profile)
                     if changed:
                         r1_re = await _run_stage15(client, updated)
                         if r1_re:
@@ -2302,7 +2546,7 @@ async def call_cloud_llm(
             reason = str(r2a.get("reason") or "")
             if isinstance(ocr_id, int) and ocr_id >= 2:
                 ocr_bbox = await _locate_cached(ocr_id)
-                updated, changed = await _zoom_verify_single_line(client, orig_img, ocr_bbox, transcription, ocr_id)
+                updated, changed = await _zoom_verify_single_line(client, orig_img, ocr_bbox, transcription, ocr_id, handwriting_profile=hw_profile)
                 if changed:
                     transcription = updated
                     new_ver = await _run_stage15(client, transcription)
@@ -2370,7 +2614,7 @@ async def call_cloud_llm(
         claimed_bbox = await _locate_cached(claimed_id, text_override=claimed_txt)
         audit = await _verify_claimed_error_visually(
             client, raw_b64_image, transcription, claimed_id, claimed_expl,
-            orig_img=orig_img, target_bbox=claimed_bbox,
+            orig_img=orig_img, target_bbox=claimed_bbox, handwriting_profile=hw_profile,
         )
         if audit and not audit.get("error_confirmed", True):
             corrected_t, changed = _apply_ocr_corrections(transcription, audit.get("ocr_corrections") or [])
@@ -2690,7 +2934,7 @@ def _prepare_upload(raw_bytes: bytes, session_id: str, orig_filename: str = "", 
     ai_img = img.copy()
     if max(ai_img.size) > MAX_AI_IMAGE_DIM:
         ai_img.thumbnail((MAX_AI_IMAGE_DIM, MAX_AI_IMAGE_DIM), _RESAMPLE_LANCZOS)
-    ai_img = ImageEnhance.Sharpness(ImageOps.autocontrast(ai_img, cutoff=1)).enhance(1.3)
+    enh_ai = _enhance_handwriting_for_ai(ai_img); ai_img.close(); ai_img = enh_ai
     try:
         ai_buf = io.BytesIO()
         ai_img.save(ai_buf, format="JPEG", quality=82)
