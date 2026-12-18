@@ -124,7 +124,7 @@ _RESAMPLE_LANCZOS = getattr(Image, "Resampling", Image).LANCZOS
 
 _RE_FENCED_PY = re.compile(r"\x60{3}(?:python)?\s*\n(.*?)\x60{3}", re.DOTALL | re.IGNORECASE)
 _RE_OPEN_PY = re.compile(r"\x60{3}(?:python)?\s*\n(.*)", re.DOTALL | re.IGNORECASE)
-_RE_PY_START = re.compile(r"^\s*(?:import |from |def |verify_|[a-zA-Z_]\w*\s*=)")
+_RE_PY_START = re.compile(r"^\s*(?:import |from |def |verify_|[a-zA-Z_]\w*(?:\s*,\s*[a-zA-Z_]\w*)*\s*=)")
 _RE_SP_HELPER = re.compile(r"\b(?:sp|sympy)\.(verify_(?:integral|derivative|equiv|equations|values)|integrate)\b")
 _RE_LINE_ID = re.compile(r"^\s*\[(\d+)\]")
 _RE_DEF_WORD = re.compile(r"\b(?:let|given|where|suppose|put|substitute|define|def|if|prove|find|solve|calculate)\b", re.IGNORECASE)
@@ -217,12 +217,15 @@ VERIFY_PROMPT = (
     "1. Indefinite integral (NEVER call symbolic integrate manually—pass raw integrand for 'integral' steps and antiderivative for 'result' steps; for u-substitution steps, substitute u back in terms of x or pass subs={u: g(x)}): verify_integral(integrand, {k: ('integral'|'result', expr), ...}, var=x, subs=None)\n"
     "2. Explicit derivative (single function y = f(x)): verify_derivative(original_expr, {k: expr, ...}, var=x)\n"
     "   - Pass RHS expression verbatim; use diff(...) when the student writes an unevaluated d(...)/dx.\n"
-    "3. Symbolic simplification / identity / symbolic Physics derivation: verify_equiv(target_expr, {k: expr, ...})\n"
-    "4. Equation chain / solving / substitution proof / implicit relation (LHS=RHS): verify_equations(subs_dict, {1: (given_lhs, given_rhs), k: (lhs_k, rhs_k), ...})\n"
+    "3. Pure identity / algebraic simplification with NO equation constraints or parameters: verify_equiv(target_expr, {k: expr, ...})\n"
+    "   - NEVER use verify_equiv when Line [1] gives an equation LHS = RHS or a parameter like 'a' — use verify_equations instead!\n"
+    "4. Equation chain / solving / substitution proof / implicit differentiation (ANY sheet where Line [1] has LHS = RHS or 'if ... = ..., prove ...'):\n"
+    "   Use ONE verify_equations(subs_dict, {1: (given_lhs, given_rhs), k: (lhs_k, rhs_k), ...}) call covering ALL equation lines [1]..[N].\n"
     "   - ALWAYS include key 1 (the given relation) so subs_dict is validated first.\n"
-    "   - subs_dict MUST satisfy the given relation and all substitutions: choose real free-variable values in the valid domain and COMPUTE every dependent variable/parameter from them; NEVER guess arbitrary values for constrained parameters.\n"
+    "   - subs_dict MUST satisfy Line [1] and all substitutions: pick free real values in the valid domain (e.g. alpha=0.7, beta=0.3 -> x=sin(0.7), y=sin(0.3)) and COMPUTE dependent parameters (e.g. a=(sqrt(1-x**2)+sqrt(1-y**2))/(x-y), dydx=sqrt((1-y**2)/(1-x**2))); NEVER guess arbitrary values for constrained parameters.\n"
+    "   - NEVER write diff(y, x) when y is a Symbol (SymPy evaluates it to 0); represent dy/dx as the symbol dydx computed in subs_dict.\n"
     "   - If ONE line has multiple chained equations (A = B => C = D), pass a list of pairs: k: [(lhs1, rhs1), (lhs2, rhs2)].\n"
-    "   - Translate inverse functions literally (cot^{-1}(a) -> acot(a), whereas cot(a) -> cot(a)).\n"
+    "   - Translate inverse functions LITERALLY (cot^{-1}(a) -> acot(a), whereas cot(a) -> cot(a) — NEVER silently add acot/asin if the student dropped ^{-1}!).\n"
     "5. Numeric Physics/Chemistry (kinematics, circuits, magnetism, thermodynamics, stoichiometry, pH, molarity), definite integrals/limits, combinatorics, probability, and CS execution traces:\n"
     "   verify_values({k: (student_numeric_val, true_numeric_val), ...})\n"
     "   - ALWAYS use verify_values (with pure Python floats/numbers, NOT strings!) for numeric Physics/Chemistry substitutions and computed values. Standard textbook approximations (like pi=3.14) automatically pass within 1.5% tolerance; real arithmetic or power-of-10 exponent errors are caught immediately.\n"
@@ -263,19 +266,25 @@ CORE GRADING RULES (ZERO FALSE POSITIVES):
    - subject MUST be one of: "Mathematics", "Physics", "Chemistry", "Biology", "Computer Science".
    - topic = concise specific subtopic; error_tag = reusable snake_case tag; error_display_name = clear 2-5 word title.
    - hidden_explanation: crisp, crystal-clear 1-2 sentences comparing the erroneous line directly against the previous valid line and showing the exact right value or transformation.
-5. SOCRATIC PRACTICE DRILLS (STRICT SOLVABILITY):
-   - Generate EXACTLY TWO short, single-line, COMPUTABLE practice problems (under 14 words each, NO newlines) testing the EXACT same concept/rule with DIFFERENT numbers or expressions.
+5. SOCRATIC MICRO-DRILLS (TARGET THE EXACT ERROR STEP — NEVER CLONE LINE [1]):
+   - Generate EXACTLY TWO short, single-line, ATOMIC practice problems (under 15 words each, NO newlines) that isolate and test ONLY the specific micro-operation/rule that broke between the previous valid line and the erroneous line—with fresh numbers/expressions.
+   - NEVER repeat or clone the full multi-step main question from Line [1]!
+     * Example (Algebra/Factoring slip inside a long integral): If the error is dropping a factor when pulling a fraction out of a square root or simplifying $3 \\cdot \\frac{1}{2} \\cdot (\\frac{1}{3})^2$, ask them to simplify a fresh radical scaling or coefficient product (e.g. "Simplify $4 \\cdot \\frac{1}{2} \\cdot (\\frac{1}{4})^2$ as a fraction." or "Find $k$ if $5\\sqrt{x^2 - \\frac{1}{25}} = k\\sqrt{25x^2 - 1}$."), NOT to solve another full integral!
+     * Example (Sign/Exponent/Power-of-10 slip in Physics or Chemistry): Ask ONLY for the isolated power-of-10 product, unit conversion, or sign step (e.g. "Compute $(2 \\times 10^{-2}) \\times (3 \\times 10^{-3})$."), NOT another multi-step word problem.
+     * Example (Inverse-function or inner-derivative slip): Ask ONLY for that single inverse evaluation or inner derivative step, NOT the whole multi-line derivation.
+     * Example (Off-by-one loop/operator bug in CS): Ask ONLY for the output/count of a tiny 1-line snippet hitting that exact boundary rule.
+   - Keep expected_answer SHORT, clean, and easy to type (an integer, simplified fraction, decimal, scientific notation like 6e-5, or a single short term—NEVER a long multi-term antiderivative or integral symbol).
    - NEVER write "Prove...", "Show that...", "Verify that...", or open-ended essay questions! Every question MUST ask for a concrete, typeable answer.
    - Solve BOTH problems completely from scratch inside practice_scratchpad FIRST, checking every sign, exponent, and coefficient, so expected_answer and accepted_answers are 100% verified.
-   - NO-SPOILER RULE: Neither the questions nor the hints may reveal what went wrong on the student's uploaded sheet. Keep each hint under 18 words, nudging only the next step for THAT practice problem.
-   - CLEAN FORMATTING: Wrap math in single $...$ (NEVER $$...$$). Escape all backslashes properly in JSON. Never put a semicolon or colon right after the action verb (write "Differentiate $y = ...$", NOT "Differentiate; $y = ...$"). Use standard LaTeX ($\\sin^{-1}$, $\\cot^{-1}$) in prose, NEVER raw computer names like arcsin/arccot. Pick clean exact answers (integers, simplified fractions, decimals, scientific notation like 1.2e-3, or clean algebra). Use PLAIN ASCII ONLY in expected_answer and accepted_answers (NEVER unicode × or superscripts like 10^{-3} inside expected_answer — write "1.256e-3 T" or "0.001256 T"). Keep answer_format_hint generic.
+   - NO-SPOILER RULE: Neither the questions nor the hints may mention or reveal what went wrong on the student's uploaded sheet. Keep each hint under 18 words, nudging only the next step for THAT micro-drill.
+   - CLEAN FORMATTING: Wrap math in single $...$ (NEVER $$...$$). Escape all backslashes properly in JSON. Never put a semicolon or colon right after the action verb (write "Simplify $...$", NOT "Simplify; $...$"). Use standard LaTeX ($\\sin^{-1}$, $\\cot^{-1}$) in prose, NEVER raw computer names like arcsin/arccot. Use PLAIN ASCII ONLY in expected_answer and accepted_answers (NEVER unicode × or superscripts like 10^{-3} inside expected_answer — write "1.256e-3 T" or "0.001256 T"). Keep answer_format_hint generic.
 
 JSON SCHEMA:
 {"has_error":bool,"error_line_transcription":str|null,"error_line_ids":[int],"subject":str,"topic":str,"error_tag":str|null,"error_display_name":str|null,"hidden_explanation":str|null,"practice_scratchpad":str,"practice_problems":[{"id":1,"question":str,"answer_format_hint":str,"hint":str,"expected_answer":str,"accepted_answers":[str]},{"id":2,"question":str,"answer_format_hint":str,"hint":str,"expected_answer":str,"accepted_answers":[str]}]}"""
 
-DRILL_PROMPT = """You are a precise STEM and Computer Science tutor. Generate EXACTLY TWO fresh, concise, single-line, COMPUTABLE practice problems (under 14 words each, NO newlines; hint under 18 words) specifically training the given weak skill.
-NEVER write "Prove...", "Show that...", or open-ended questions—each problem MUST have a concrete, typeable answer.
-Solve and verify both answers step-by-step in practice_scratchpad first. Wrap math in single $...$ (NEVER $$...$$) with clean LaTeX ($\\sin^{-1}$, $\\cot^{-1}$, never raw arcsin/arccot). Write clean phrasing like "Differentiate $y = ...$" (no semicolon after the verb). Plain ASCII ONLY in expected_answer and accepted_answers (use e-notation like 1.2e-4 for small/large numbers, never unicode ×). Generic answer_format_hint only.
+DRILL_PROMPT = """You are a precise STEM and Computer Science tutor. Generate EXACTLY TWO fresh, short, single-line, ATOMIC micro-drills (under 15 words each, NO newlines; hint under 18 words) isolating ONLY the specific weak error pattern—NOT long multi-step textbook problems.
+Keep each expected_answer short and easy to type (a number, simplified fraction, scientific notation, or single short algebraic term). NEVER write "Prove...", "Show that...", or open-ended questions—each problem MUST have a concrete, typeable answer.
+Solve and verify both answers step-by-step in practice_scratchpad first. Wrap math in single $...$ (NEVER $$...$$) with clean LaTeX ($\\sin^{-1}$, $\\cot^{-1}$, never raw arcsin/arccot). Write clean phrasing like "Simplify $...$" (no semicolon after the verb). Plain ASCII ONLY in expected_answer and accepted_answers (use e-notation like 1.2e-4 for small/large numbers, never unicode ×). Generic answer_format_hint only.
 Output ONLY valid JSON:
 {"practice_scratchpad":str,"practice_problems":[{"id":1,"question":str,"answer_format_hint":str,"hint":str,"expected_answer":str,"accepted_answers":[str]},{"id":2,"question":str,"answer_format_hint":str,"hint":str,"expected_answer":str,"accepted_answers":[str]}]}"""
 
@@ -316,7 +325,7 @@ asin, acos, atan, acot, asec, acsc = sp.asin, sp.acos, sp.atan, sp.acot, sp.asec
 arcsin, arccos, arctan, arccot = sp.asin, sp.acos, sp.atan, sp.acot
 arcsec, arccsc = sp.asec, sp.acsc
 sinh, cosh, tanh = sp.sinh, sp.cosh, sp.tanh
-C1, C2, C3, c1, c2, c3, K1, K2, mu0, eps0 = sp.symbols("C1 C2 C3 c1 c2 c3 K1 K2 mu0 eps0", real=True)
+C1, C2, C3, c1, c2, c3, K1, K2, mu0, eps0, dydx = sp.symbols("C1 C2 C3 c1 c2 c3 K1 K2 mu0 eps0 dydx", real=True)
 C_1, C_2 = C1, C2
 e, exp, pi, E, Abs, Rational = sp.E, sp.exp, sp.pi, sp.E, sp.Abs, sp.Rational
 diff, limit, oo, factorial, binomial = (
@@ -518,10 +527,17 @@ def verify_derivative(original_expr, steps, var=x):
 def verify_equiv(target_expr, steps, var=None):
     target = sp.sympify(target_expr)
     prev_k, prev_expr = 1, target
+    target_syms = {s.name for s in target.free_symbols}
     for k_id in sorted(steps, key=_line_num):
         raw_expr = steps[k_id][1] if (isinstance(steps[k_id], tuple) and len(steps[k_id]) == 2) else steps[k_id]
         try:
             expr = sp.sympify(raw_expr)
+            expr_syms = {s.name for s in expr.free_symbols}
+            if target_syms and expr_syms and target_syms.isdisjoint(expr_syms):
+                raise ValueError(
+                    "Invalid verify_equiv on constrained equation with disjoint variables; "
+                    "use ONE verify_equations(subs_dict, {1: (lhs1, rhs1), ...}) call instead."
+                )
             step_pts = _pick_point_dicts([target, expr])
             if not step_pts:
                 raise ValueError("no valid real test point")
@@ -541,6 +557,10 @@ def verify_equiv(target_expr, steps, var=None):
                 print(f"Line [{k_id}]: MISMATCH (at {_fmt_pts(last_pt)}: got={last_got:.4f}, expected={last_exp:.4f}{ratio})")
                 print(f"  -> Previous valid Line [{prev_k}] simplified: {_pretty_expr(prev_expr)}")
                 print(f"  -> Erroneous Line [{k_id}] simplified: {_pretty_expr(expr)}")
+        except ValueError as ve:
+            if "Invalid verify_equiv" in str(ve):
+                raise
+            print(f"Line [{k_id}]: SKIP ({ve})")
         except Exception as e:
             print(f"Line [{k_id}]: SKIP ({e})")
 
@@ -1043,6 +1063,18 @@ def run_safe_python_verifier(raw_reply: str) -> Tuple[str, str]:
                 node.id in BANNED_VERIFY_NAMES or (node.id.startswith("_") and node.id != "_")
             ):
                 return "", f"Disallowed identifier: {node.id}"
+        verify_call_count = sum(
+            1
+            for node in ast.walk(tree)
+            if isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id.startswith("verify_")
+        )
+        if verify_call_count >= 3:
+            return "", (
+                f"Too many separate verify_* calls ({verify_call_count}); "
+                "use ONE single verify_equations(subs_dict, {1: (lhs1, rhs1), ...}) call covering all lines."
+            )
     except SyntaxError as e:
         print("--> Stage 1.5 syntax error:", e)
         return "", f"SyntaxError: {e}"
@@ -1813,7 +1845,9 @@ async def _run_stage2(
             f"The first error is ALREADY CONFIRMED on Line [{confirmed_error_id}]. "
             f"Set has_error=true and error_line_ids=[{confirmed_error_id}]. "
             "Write a crisp 1-2 sentence hidden_explanation comparing that line to the previous valid line, "
-            "design 2 short COMPUTABLE practice problems (NEVER 'prove'/'show that'), verify both answers in 'practice_scratchpad', and output ONLY valid JSON."
+            "then design 2 short, ATOMIC micro-drills isolating ONLY the exact broken micro-operation between the previous valid line and that erroneous line "
+            "(NEVER clone the full main problem from Line [1], NEVER 'prove'/'show that', keep expected_answer short and typeable). "
+            "Verify both answers in 'practice_scratchpad' and output ONLY valid JSON."
         )
         think_lvl = "LOW"
     else:
@@ -1821,7 +1855,7 @@ async def _run_stage2(
             f"Literal line-by-line transcription of the student's work:\n\n{work_text}{verify_block}{lang_note}\n\n"
             "Identify the FIRST line with a genuine mathematical, scientific, or code error "
             "(NEVER pick the given problem statement [1], and NEVER flag standard textbook approximations like pi=3.14 or g=9.8/10). "
-            "If an error exists, generate 2 short COMPUTABLE practice problems (NEVER 'prove'/'show that'). Output ONLY the final JSON."
+            "If an error exists, generate 2 short ATOMIC micro-drills isolating ONLY the exact broken micro-step (NEVER clone the full main question from Line [1], NEVER 'prove'/'show that'). Output ONLY the final JSON."
         )
         think_lvl = "MEDIUM"
 
