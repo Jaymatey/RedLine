@@ -1,6 +1,7 @@
 import ast
 import asyncio
 import base64
+import difflib
 import gc
 import hashlib
 import io
@@ -91,7 +92,8 @@ ALLOWED_ORIGINS = [
 
 # Memory & image guardrails tuned for Render Free (512 MB RAM, 0.1 vCPU)
 MAX_UPLOAD_BYTES = 10 * 1024 * 1024
-MAX_FULL_IMAGE_DIM = 1200
+MAX_FULL_IMAGE_DIM = 1600
+PIPELINE_VERSION = "v4-zoomstrips-theory"
 MAX_AI_IMAGE_DIM = 1024
 MAX_ZOOM_CROP_WIDTH = 860
 MAX_CACHE_ENTRIES = 6
@@ -185,17 +187,20 @@ _RE_NON_ANSWER = re.compile(r"^(?:proved|proven|qed|q\.e\.d\.|shown|verified|tru
 # Universal STEM Prompts (Domain-General, Neuro-Symbolic Grounded)
 # ---------------------------------------------------------------------------
 STAGE1_TRANSCRIBE_PROMPT = """You are reading a student's handwritten or typed STEM or Computer Science solution sheet from top to bottom.
+Image 1 is the full-page overview. If additional images (Images 2, 3, 4...) are provided, they are HIGH-RESOLUTION ZOOMED HORIZONTAL STRIPS (Top / Middle / Bottom with slight vertical overlap) of the exact same page—READ EVERY SINGLE LINE FROM THE ZOOMED STRIPS for maximum glyph accuracy, and deduplicate overlapping lines cleanly so every line appears exactly once in top-to-bottom order.
+
 Transcribe every logical problem statement and solution step cleanly in ONE compact JSON response:
 
 - "lines": List of {"id": 1, "text": "..."} in strict top-to-bottom order (id = 1, 2, 3, ...).
-  * IGNORE blank margins, scratched-out/crossed-out words, and printed notebook metadata ("Date", "Page", page numbers).
-  * MERGE multi-line wrapped prose paragraphs (such as a multi-line word problem at the top) into ONE single entry — the full given question MUST be id = 1.
-  * Keep EVERY distinct mathematical, physics, chemistry, or code step/equation as its own separate entry (id = 2, 3, ...). If one long equation wraps onto a continuation line (e.g. a trailing "× (...)" directly underneath), merge that wrapped continuation into the same equation entry.
+  * IGNORE blank margins, scratched-out/crossed-out words, faint reverse-page ink bleed-through, and printed notebook metadata ("Date", "Page", page numbers).
+  * MERGE multi-line wrapped question statements at the top into ONE single entry (id = 1).
+  * For math/physics/chemistry derivations and code: keep EVERY distinct equation, step, or code statement as its own separate entry (id = 2, 3, ...). If one long equation wraps onto a continuation line (e.g. a trailing "× (...)" directly underneath), merge that wrapped continuation into the same equation entry.
+  * For pure text theory/conceptual answers (Physics, Chemistry, Biology): keep the question/heading (if written) as id = 1, and group each distinct logical sentence, law statement, or bullet point as its own entry (id = 2, 3, ...). Preserve the student's actual scientific terms and conceptual claims faithfully—NEVER silently replace a wrong scientific term (e.g. "stroma" vs "thylakoid", "endothermic" vs "exothermic", "oxidation" vs "reduction").
   * Transcribe VERBATIM as clean plain text/LaTeX (or exact code):
-    - Inspect EVERY glyph with extreme care: powers of 10 (e.g. 10^{-2} vs 10^{-3} vs 10^{-4} vs 10^{-6}), exponents, stacked fractions, inverse superscripts (^{-1} vs no ^{-1}), primes, subscripts, radicals, +/- signs, decimal points, physical units, chemical subscripts/charges, and code operators (=, ==, <=, <).
+    - Inspect EVERY glyph in the zoomed strips with extreme care: powers of 10 (e.g. 10^{-2} vs 10^{-3} vs 10^{-4} vs 10^{-6}), exponents, stacked fractions, inverse superscripts (^{-1} vs no ^{-1}), primes, subscripts, radicals, +/- signs, decimal points, physical units, chemical subscripts/charges, and code operators (=, ==, <=, <).
     - Calibrate the student's handwriting across ALL lines (especially line 1 and the boxed/final answer) to disambiguate lookalike glyphs (open-top 4 vs 3/5/h/9 — especially in exponents like 10^{-4} vs 10^{-3} — 6 vs 5/0 — especially in array sizes like new int[6] vs new int[5] — and 2 vs z, 1 vs 7/l, 5 vs s, t vs +, u vs v, n vs h).
-    - For handwritten code (Java/C++/Python), ignore faint reverse-page bleed-through, and transcribe EVERY brace { and } faithfully—including an inline closing } written at the end of a statement line (e.g. 'return; }' or 'ST[pt] = ele; }').
-    - NEVER silently auto-correct a student's mistake! Transcribe EXACTLY what the student wrote (wrong exponent, dropped sign, missing ^{-1}, wrong coefficient, wrong unit, or off-by-one loop bound).
+    - For handwritten code (Java/C++/Python), transcribe EVERY brace { and } faithfully—including stylized curly closing braces } written inline right after a semicolon (e.g. 'return; }' or 'ST[pt] = ele; }').
+    - NEVER silently auto-correct a genuine mistake! Transcribe EXACTLY what the student wrote (wrong exponent, dropped sign, missing ^{-1}, wrong coefficient, wrong unit, wrong scientific fact, or off-by-one loop bound).
 
 Output ONLY valid JSON:
 {"lines":[{"id":1,"text":"..."},{"id":2,"text":"..."}]}"""
@@ -258,12 +263,21 @@ CORE GRADING RULES (ZERO FALSE POSITIVES):
    - NEVER dispute or override a confirmed MISMATCH.
    - NEVER flag a line marked MATCH as a computational error unless there is a concrete non-symbolic flaw (lost/extraneous roots, division by zero, reversed inequality sign, wrong physical units/dimensions, wrong chemical balancing/charges, or a real code edge-case bug).
    - ALWAYS identify the FIRST erroneous step line (never the given problem statement [1], and never a downstream consequence of an earlier error).
-2. HANDWRITING & TEXTBOOK CONVENTIONS (NEVER FALSE-FLAG):
+2. HANDWRITING, SPELLING & TEXTBOOK CONVENTIONS (NEVER FALSE-FLAG):
+   - NEVER flag spelling mistakes, grammar slips, handwriting typos, or standard abbreviations (e.g. "propotional", "mitocondria", "magnatic", "temp.", "conc.", "eqm") when the intended scientific term is clear. Spelling is NEVER an error.
    - NEVER flag standard textbook constant approximations such as $\\pi \\approx 3.14$ or $22/7$, $g \\approx 9.8$ or $10\\text{ m/s}^2$, $e \\approx 2.718$, $R \\approx 8.31$, or normal 2-3 significant-figure rounding (within ~1.5% of the exact value).
    - Never flag an isolated visually ambiguous glyph swap if surrounding lines use the original symbol consistently.
    - Never penalize valid alternative methods, skipped trivial arithmetic steps, equivalent algebraic/trig forms, or omitted "+ C" in intermediate steps if the final step is valid.
    - Never flag prose-only transition sentences unless they state a false claim.
-   - For handwritten code (Java/C++/Python): NEVER nitpick faint or stylized handwritten braces/semicolons/imports when the student's intent is clear—focus on genuine logical, control-flow, or runtime bugs (e.g. an unbraced multi-statement else/if block where later statements run unconditionally, wrong overflow/underflow bounds, or off-by-one loop conditions like `<` vs `<=`).
+2B. THEORY & CONCEPT-BASED TEXT ANSWERS (PHYSICS / CHEMISTRY / BIOLOGY):
+   - When the sheet is a text/theory/conceptual answer (definitions, laws, mechanisms, explanations, comparisons, biological processes, physical chemistry principles):
+     * COMPLETELY IGNORE spellings, grammar, and messy handwriting. Judge ONLY the actual scientific theory, factual accuracy, cause-and-effect reasoning, and conceptual completeness.
+     * Priority 1 (Factual / Conceptual Error): Flag the exact line containing a wrong scientific claim, inverted cause-and-effect, wrong law/mechanism, wrong site/organelle/enzyme/reactant/product, wrong equilibrium/polarity shift, or wrong proportionality.
+     * Priority 2 (Missing Key Theoretical Point / Mandatory Condition): If every written statement is true, check if the answer omits a MANDATORY scientific condition or essential conceptual point required for correctness (e.g. Ohm's law omitting "at constant temperature", Boyle's law omitting "at constant temperature", Lenz's law omitting "opposes the cause producing it", Le Chatelier omitting "shifts to counteract the stress", or missing a critical stage/product in a biological or chemical mechanism). If a key conceptual point is missing, set has_error=true, flag the final answer/conclusion line where the explanation falls short, and clearly explain the missing theoretical point in hidden_explanation.
+     * If the scientific theory is accurate and covers all essential conceptual points (regardless of spelling errors), set has_error=false.
+2C. HANDWRITTEN CODE (JAVA / C++ / PYTHON):
+   - STRICTLY IGNORE isolated single-character handwriting/punctuation nitpicks (a lone missing `}` before `else`, a missing `.` in `import java.util.*`, or a missing `;`) when block intent is clear.
+   - ALWAYS prioritize genuine logical, control-flow, or runtime bugs: e.g. an unbraced multi-statement `if`/`else` block where subsequent statements execute unconditionally (like `else ele = ST[pt]; pt--; println(...)` running `pt--` even on underflow), wrong stack/queue overflow or underflow conditions, wrong pointer update order, or off-by-one loop bounds (`<` vs `<=`).
 3. NO-ERROR CASE:
    - Set has_error=false ONLY if EVERY step line up to and including the final answer is valid.
    - When has_error=false, set error_line_transcription=null, error_line_ids=[], error_tag=null, error_display_name=null, hidden_explanation=null, practice_scratchpad="", practice_problems=[].
@@ -279,6 +293,7 @@ CORE GRADING RULES (ZERO FALSE POSITIVES):
      * Example (Sign/Exponent/Power-of-10 slip in Physics or Chemistry): Ask ONLY for the isolated power-of-10 product, unit conversion, or sign step (e.g. "Compute $(2 \\times 10^{-2}) \\times (3 \\times 10^{-3})$."), NOT another multi-step word problem.
      * Example (Inverse-function or inner-derivative slip): Ask ONLY for that single inverse evaluation or inner derivative step, NOT the whole multi-line derivation.
      * Example (CS logic/control-flow/loop bug): Give a tiny 2-3 line code snippet with concrete numbers and ask ONLY for its exact numeric output, final variable value, iteration count, or corrected boolean condition (e.g. "If `x = -1; if (x == -1) a = 0; else a = 5; x--;` what is `x`?"). NEVER ask trivia/prose-phrase questions like "Where must the brace go?" or "What is missing before else?"!
+     * Example (Physics/Chemistry/Biology theory or missing-concept error): Ask a crisp conceptual recall or application question with a 1-3 word scientific answer (e.g. "In which part of the chloroplast does the light reaction occur?" -> "thylakoid"; "Which physical quantity must stay constant for Ohm's law?" -> "temperature"; "If pressure rises on $\\text{N}_2 + 3\\text{H}_2 \\rightleftharpoons 2\\text{NH}_3$, which side does equilibrium shift?" -> "right"). Include clean synonyms in accepted_answers.
    - Keep expected_answer SHORT, clean, and easy to type (an integer, simplified fraction, decimal, scientific notation like 6e-5, or a single short term—NEVER a long multi-term antiderivative or integral symbol).
    - NEVER write "Prove...", "Show that...", "Verify that...", or open-ended essay questions! Every question MUST ask for a concrete, typeable answer.
    - Solve BOTH problems completely from scratch inside practice_scratchpad FIRST, checking every sign, exponent, and coefficient, so expected_answer and accepted_answers are 100% verified.
@@ -298,7 +313,7 @@ VISUAL_RECHECK_PROMPT = """Second-pass visual & logical audit (first pass found 
 Check strictly for:
 (1) Silent OCR auto-correction of a real student mistake (wrong power of 10, wrong sign, wrong coefficient, missing exponent or inverse ^{-1}, wrong denominator/numerator, wrong chemical subscript/coefficient, wrong code operator, or wrong final answer).
 (2) Any concrete non-symbolic flaw (lost/extraneous roots, division by zero, flipped inequality, wrong units/dimensions, wrong integration/summation limits, or code edge-case bug).
-Ignore standard textbook approximations (e.g. pi = 3.14, g = 9.8 or 10), harmless handwriting ambiguity, or equivalent notation. Never flag given line [1].
+For text theory answers (Physics/Chemistry/Biology), inspect actual scientific theory accuracy and missing mandatory conceptual points/conditions—STRICTLY IGNORE spelling mistakes, grammar slips, or abbreviations. For code, ignore minor single-character punctuation/brace nitpicks and check only real logic/control-flow/bounds bugs. Ignore standard textbook approximations (pi = 3.14, g = 9.8/10). Never flag given line [1].
 Output ONLY valid JSON:
 {"confirmed_clean":bool,"subject":"Mathematics"|"Physics"|"Chemistry"|"Biology"|"Computer Science","topic":str,"ocr_autocorrected_line_id":int|null,"logical_error_line_id":int|null,"reason":str|null}"""
 
@@ -307,7 +322,8 @@ LOGIC_RECHECK_PROMPT = """Adversarial logical & domain audit (first pass found N
 - Reversed or dropped inequality signs, domain violations (log/sqrt of negative, division by zero)
 - Missing inverse function notation (e.g. writing f(a) instead of f^{-1}(a)) or constant-of-integration / boundary-condition errors
 - Physical unit/dimensional inconsistency, vector direction/sign convention errors, unbalanced chemical equations or wrong charge conservation
-- Computer science off-by-one bounds, mutation/aliasing, integer vs float division, or base-case bugs
+- Computer science off-by-one bounds (`<` vs `<=`), unbraced multi-statement if/else execution bugs, mutation/aliasing, integer vs float division, or base-case bugs
+- Physics/Chemistry/Biology theory errors: factually wrong scientific claims, inverted mechanisms, or omitted mandatory conditions/key conceptual points (STRICTLY IGNORE spelling or grammar mistakes)
 Ignore standard textbook constant approximations (pi = 3.14, g = 9.8/10). Do NOT dispute SymPy MATCH lines unless there is a concrete domain, root, sign, unit, or logic flaw. Never flag line [1].
 Output ONLY valid JSON:
 {"confirmed_clean":bool,"subject":"Mathematics"|"Physics"|"Chemistry"|"Biology"|"Computer Science","topic":str,"error_line_id":int|null,"reason":str|null}"""
@@ -318,8 +334,9 @@ Compare the claimed error DIRECTLY against the actual ink strokes—inspect BOTH
 Ignore faint ink bleeding through from the back of the page.
 
 Decide:
-- If the claimed error is GENUINELY present in the student's actual handwriting, set "error_confirmed": true and "ocr_corrections": [].
+- If the claimed error is merely a SPELLING MISTAKE, grammar slip, or minor handwritten punctuation/single-brace nitpick (e.g. missing lone `}` right after `return;` before `else`, or missing `.` in `import java.util.*`) rather than a genuine scientific theory/missing-point error or real code logic/control-flow bug, set "error_confirmed": false and explain why in "reason" (and include any OCR corrections in "ocr_corrections").
 - If the claimed error is a FALSE ALARM caused by an OCR misread on the flagged line OR an earlier line (e.g. `new int[6]` misread as `new int[5]`, or a missed inline `}` right after `return;`), set "error_confirmed": false and list EVERY misread line in "ocr_corrections" with its exact verbatim text from the image.
+- Otherwise, if the claimed conceptual, theoretical, missing-point, or code logic error is GENUINELY present, set "error_confirmed": true and "ocr_corrections": [].
 
 Output ONLY valid JSON:
 {"error_confirmed":bool,"ocr_corrections":[{"id":10,"text":"..."}],"reason":str}"""
@@ -948,18 +965,18 @@ _sympy_worker = _SympyWorker()
 _http_client: Optional[httpx.AsyncClient] = None
 _TABLE_COLS: Dict[str, Set[str]] = {}
 _MODEL_COOLDOWN_UNTIL: Dict[str, float] = {}
-_ANALYSIS_CACHE: "OrderedDict[Tuple[str, str], Tuple[Optional[list], str, str]]" = OrderedDict()
+_ANALYSIS_CACHE: "OrderedDict[Tuple[str, str, str], Tuple[Optional[list], str, str]]" = OrderedDict()
 _CHECK_LOCK = asyncio.Semaphore(1)
 
 
-def _cache_get(key: Tuple[str, str]):
+def _cache_get(key: Tuple[str, str, str]):
     val = _ANALYSIS_CACHE.get(key)
     if val is not None:
         _ANALYSIS_CACHE.move_to_end(key)
     return val
 
 
-def _cache_put(key: Tuple[str, str], val: Tuple[Optional[list], str, str]) -> None:
+def _cache_put(key: Tuple[str, str, str], val: Tuple[Optional[list], str, str]) -> None:
     _ANALYSIS_CACHE[key] = val
     _ANALYSIS_CACHE.move_to_end(key)
     while len(_ANALYSIS_CACHE) > MAX_CACHE_ENTRIES:
@@ -1122,6 +1139,7 @@ async def _llm_chat(
     thinking_level: str = "LOW",
     stage_label: str = "NVIDIA NIM",
     raise_on_error: bool = False,
+    prefer_strong_vl: bool = False,
 ) -> str:
     api_key = NVIDIA_API_KEY or os.getenv("NVIDIA_API_KEY", "").strip()
     if not api_key:
@@ -1135,7 +1153,11 @@ async def _llm_chat(
         messages.append({"role": "system", "content": system_prompt})
 
     if images:
-        ordered = list(NVIDIA_VISION_CASCADE)
+        ordered = (
+            [m for m in dict.fromkeys((NVIDIA_TEXT_MODEL, NVIDIA_VISION_MODEL, NVIDIA_VISION_FALLBACK)) if m]
+            if prefer_strong_vl
+            else list(NVIDIA_VISION_CASCADE)
+        )
         content_parts: List[dict] = [{"type": "text", "text": user_content}]
         for b64_img in images:
             image_url = (
@@ -1274,6 +1296,36 @@ async def _llm_chat(
 # ---------------------------------------------------------------------------
 # Precision Ruler-Grid Line Localization (eliminates VLM spatial drift forever)
 # ---------------------------------------------------------------------------
+def _make_zoomed_page_strips(orig_img: Optional[Image.Image], max_strip_w: int = 1024) -> List[str]:
+    """Split a tall/dense page into 2-3 overlapping high-resolution zoomed horizontal strips
+    so Stage 1 deciphers EVERY line at ~2.5x-3x pixel clarity in a single vision call."""
+    if orig_img is None:
+        return []
+    w, h = orig_img.size
+    aspect = h / max(1, w)
+    n_strips = 3 if aspect >= 1.15 else (2 if aspect >= 0.72 else 1)
+    if n_strips == 1:
+        return []
+    overlap = 0.14
+    step = (1.0 - overlap) / n_strips
+    strips: List[str] = []
+    for idx in range(n_strips):
+        y1_frac = max(0.0, idx * step)
+        y2_frac = min(1.0, (idx + 1) * step + overlap) if idx < n_strips - 1 else 1.0
+        crop = orig_img.crop((0, round(y1_frac * h), w, round(y2_frac * h)))
+        if crop.width > max_strip_w:
+            crop = crop.resize(
+                (max_strip_w, max(1, round(crop.height * (max_strip_w / crop.width)))),
+                _RESAMPLE_LANCZOS,
+            )
+        crop = ImageEnhance.Sharpness(ImageOps.autocontrast(crop, cutoff=1)).enhance(1.35)
+        buf = io.BytesIO()
+        crop.save(buf, format="JPEG", quality=84)
+        strips.append(base64.b64encode(buf.getvalue()).decode("utf-8"))
+        crop.close()
+    return strips
+
+
 def _make_ruler_overlay_b64(orig_img: Image.Image) -> str:
     """Overlay crisp 0..1000 blue Y-ruler and orange X-ruler ticks directly on a copy
     of the image (1:1 coordinates, ~30 ms, ~120 KB JPEG) so the VLM reads exact
@@ -1941,6 +1993,29 @@ def _enforce_confirmed_error(content: str, confirmed_error_id: int, transcriptio
     return json.dumps(parsed) if changed else content
 
 
+_RE_TRIVIAL_SURFACE_NITPICK = re.compile(
+    r"\b(?:spelling|misspell\w*|typo|grammat\w*|grammar|missing\s+(?:a\s+)?closing\s+brace\s+before\s+else|"
+    r"missing_closing_brace_before_else|missing_semicolon|missing\s+semicolon|missing\s+dot\s+in\s+import|"
+    r"import\s+syntax|punctuation\s+error)\b",
+    re.IGNORECASE,
+)
+
+
+def _is_trivial_surface_nitpick(parsed: Optional[dict]) -> bool:
+    """Detect surface-level spelling/grammar/isolated-punctuation nitpicks on non-SymPy sheets
+    (keeps real unbraced multi-statement else/if execution bugs, theory errors, and missing concepts)."""
+    if not parsed or not parsed.get("has_error"):
+        return False
+    blob = " ".join(
+        str(parsed.get(k) or "")
+        for k in ("error_tag", "error_display_name", "hidden_explanation")
+    )
+    # Never treat unbraced multi-statement control-flow bugs (e.g. pt-- executing on underflow) as a nitpick
+    if re.search(r"\b(?:unconditionally|multi[- ]?statement|underflow|overflow|still\s+executes|outside\s+the\s+else)\b", blob, re.IGNORECASE):
+        return False
+    return bool(_RE_TRIVIAL_SURFACE_NITPICK.search(blob))
+
+
 def _is_solvable_problem(p: dict) -> bool:
     if not isinstance(p, dict):
         return False
@@ -1969,6 +2044,7 @@ async def _run_stage2(
     confirmed_error_id: Optional[int] = None,
     recheck_reason: str = "",
     language: str = "en-GB",
+    page_image_b64: Optional[str] = None,
 ) -> str:
     work_text = _truncate_transcription_at(transcription, confirmed_error_id) if confirmed_error_id is not None else transcription
     effective_ver = _filter_verification_for_error(verification_out, confirmed_error_id) if confirmed_error_id is not None else verification_out
@@ -2001,15 +2077,18 @@ async def _run_stage2(
         )
         think_lvl = "MEDIUM"
 
+    s2_images = [page_image_b64] if (page_image_b64 and not verification_out) else None
     content = await _llm_chat(
         client,
         SYSTEM_PROMPT,
         grade_msg,
+        images=s2_images,
         max_tokens=3072,
         json_mode=True,
         thinking_level=think_lvl,
         stage_label="NVIDIA NIM Stage 2",
         raise_on_error=True,
+        prefer_strong_vl=bool(s2_images),
     )
     parsed = _try_parse_llm_json(content)
     needs_retry = parsed is None or (
@@ -2021,12 +2100,14 @@ async def _run_stage2(
             client,
             SYSTEM_PROMPT,
             grade_msg
-            + "\nCRITICAL RETRY: Ensure strictly valid JSON with 2 short, COMPUTABLE practice_problems (NO 'prove' or 'show that' prompts) and concrete non-empty plain-ASCII expected_answer.",
+            + "\nCRITICAL RETRY: Ensure strictly valid JSON with 2 short, COMPUTABLE practice_problems (NO 'prove', 'show that', or trivia/phrase prompts) and concrete non-empty plain-ASCII expected_answer.",
+            images=s2_images,
             max_tokens=3072,
             json_mode=True,
             thinking_level="MEDIUM",
             stage_label="NVIDIA NIM Stage 2 retry",
             raise_on_error=True,
+            prefer_strong_vl=bool(s2_images),
         )
 
     if confirmed_error_id is not None:
@@ -2075,12 +2156,23 @@ async def call_cloud_llm(
         located_boxes[line_id] = bbox
         return bbox
 
-    # STAGE 1: Focused Vision pass -> verbatim logical lines only (50% fewer tokens, faster & sharper OCR)
+    # STAGE 1: Multi-Strip Zoomed Vision pass -> full-page overview + 2-3 overlapping high-res horizontal strips
+    # so EVERY single line is deciphered at ~2.5x-3x zoom right from the start!
+    zoom_strips = await asyncio.to_thread(_make_zoomed_page_strips, orig_img)
+    s1_images = [raw_b64_image] + zoom_strips
+    s1_prompt_msg = (
+        f"Image 1 is the full-page overview. Images 2..{len(s1_images)} are overlapping HIGH-RES ZOOMED STRIPS (top to bottom) of the same page. "
+        "Read EVERY single line carefully from the zoomed strips (deduplicating overlap) so exponents, array sizes, braces, units, and handwritten theory sentences are 100% accurate. "
+        "Transcribe the complete question/heading as id=1 and every distinct step, statement, or code line top-to-bottom verbatim."
+        if zoom_strips
+        else "Transcribe the complete problem statement as id=1 and every distinct mathematical, scientific, or code step top-to-bottom verbatim."
+    )
+    print(f"--> Stage 1 sending overview + {len(zoom_strips)} high-res zoomed strip(s)...")
     raw_s1 = await _llm_chat(
         client,
         STAGE1_TRANSCRIBE_PROMPT,
-        "Transcribe the complete problem statement as id=1 and every distinct mathematical, scientific, or code step top-to-bottom verbatim.",
-        images=[raw_b64_image],
+        s1_prompt_msg,
+        images=s1_images,
         max_tokens=4096,
         json_mode=True,
         thinking_level="HIGH",
@@ -2238,12 +2330,36 @@ async def call_cloud_llm(
     if _all_step_lines_matched(transcription, verification_out):
         return await _confirm_zero_error()
 
-    content = await _run_stage2(client, transcription, verification_out, language=language)
+    s2_img = raw_b64_image if not verification_out else None
+    content = await _run_stage2(
+        client, transcription, verification_out, language=language, page_image_b64=s2_img
+    )
     parsed = _try_parse_llm_json(content)
 
-    # Visual Claim Audit: when Stage 2 flags an error WITHOUT a SymPy MISMATCH backing it
-    # (e.g. CS code, Biology, conceptual Physics/Chemistry), verify the ink strokes first so an
-    # OCR misread (like `new int[6]` read as `new int[5]`) can NEVER trigger a false error!
+    # Hard Guardrail 1: Reject pure spelling/grammar/isolated-punctuation nitpicks on non-SymPy sheets
+    # and force Stage 2 to inspect the FULL sheet for genuine theory/missing-point or code logic bugs!
+    if parsed and parsed.get("has_error") and not _find_first_mismatch_line(verification_out) and _is_trivial_surface_nitpick(parsed):
+        nitpick_ids = [int(n) for item in (parsed.get("error_line_ids") or []) for n in re.findall(r"\d+", str(item)) if int(n) >= 2]
+        nit_id = nitpick_ids[0] if nitpick_ids else 2
+        print(f"--> Rejected trivial surface/punctuation/spelling nitpick on Line [{nit_id}] ({parsed.get('error_tag')}); re-grading for real theory/logic bugs...")
+        content = await _run_stage2(
+            client,
+            transcription,
+            verification_out,
+            recheck_reason=(
+                f"REJECTED SURFACE NITPICK on Line [{nit_id}] ({parsed.get('error_display_name')}): "
+                "Do NOT flag spelling errors, grammar typos, or isolated missing single-character braces/semicolons/dots. "
+                "Re-examine ALL remaining lines for a GENUINE scientific theory error, missing mandatory conceptual point, "
+                "or real code logic/control-flow/runtime bug (such as an unbraced multi-statement else/if block where later statements "
+                "execute unconditionally, wrong array/overflow bounds, or off-by-one loop bounds like `<` vs `<=`). "
+                "If none exists, return has_error=false."
+            ),
+            language=language,
+            page_image_b64=s2_img,
+        )
+        parsed = _try_parse_llm_json(content)
+
+    # Hard Guardrail 2: Visual Claim Audit on non-SymPy errors (checks zoomed context crop against ink)
     if parsed and parsed.get("has_error") and not _find_first_mismatch_line(verification_out):
         raw_ids = parsed.get("error_line_ids") or []
         id_list = raw_ids if isinstance(raw_ids, list) else [raw_ids]
@@ -2258,21 +2374,19 @@ async def call_cloud_llm(
         )
         if audit and not audit.get("error_confirmed", True):
             corrected_t, changed = _apply_ocr_corrections(transcription, audit.get("ocr_corrections") or [])
+            refute_reason = str(audit.get("reason") or f"Visual audit confirmed Line [{claimed_id}] has no substantive error.")
             if changed:
                 transcription = corrected_t
                 print("--> Claim Audit fixed OCR misread; re-grading corrected transcript:\n", transcription)
-                content = await _run_stage2(client, transcription, verification_out, language=language)
-                parsed = _try_parse_llm_json(content)
-            else:
-                refute_reason = str(audit.get("reason") or f"Visual audit confirmed Line [{claimed_id}] has no error.")
-                content = await _run_stage2(
-                    client,
-                    transcription,
-                    verification_out,
-                    recheck_reason=f"Visual audit CONFIRMED Line [{claimed_id}] is NOT an error ({refute_reason}). Check remaining lines carefully or return has_error=false.",
-                    language=language,
-                )
-                parsed = _try_parse_llm_json(content)
+            content = await _run_stage2(
+                client,
+                transcription,
+                verification_out,
+                recheck_reason=f"Visual audit CONFIRMED Line [{claimed_id}] is NOT a valid error ({refute_reason}). Check remaining lines for genuine conceptual/theory/missing-point or code logic bugs, or return has_error=false.",
+                language=language,
+                page_image_b64=s2_img,
+            )
+            parsed = _try_parse_llm_json(content)
 
     if parsed and parsed.get("has_error"):
         raw_ids = parsed.get("error_line_ids") or []
@@ -2297,12 +2411,37 @@ def try_sympy_check(user_ans: str, expected_ans: str) -> Optional[bool]:
     return _sympy_worker.grade_equiv(user_ans, expected_ans)
 
 
+def _clean_prose_answer(val: str) -> str:
+    s = re.sub(r"[^a-z\s]", " ", val.strip().lower())
+    words = [w for w in s.split() if w not in {"a", "an", "the", "of", "to", "in", "at", "is", "are"}]
+    return " ".join(w[:-1] if len(w) > 4 and w.endswith("s") and not w.endswith("ss") else w for w in words)
+
+
+def _fuzzy_theory_match(user_ans: str, expected_ans: str) -> bool:
+    """Spelling-tolerant grader strictly for pure alphabetic theory/concept answers (length >= 5,
+    no digits or math/code operators), so minor student typos never fail a concept drill."""
+    if re.search(r"[0-9=<>+*/^|()\[\]{}]", user_ans) or re.search(r"[0-9=<>+*/^|()\[\]{}]", expected_ans):
+        return False
+    u_clean, e_clean = _clean_prose_answer(user_ans), _clean_prose_answer(expected_ans)
+    if not u_clean or not e_clean:
+        return False
+    if u_clean == e_clean:
+        return True
+    if len(e_clean) >= 5 and len(u_clean) >= 4:
+        return difflib.SequenceMatcher(None, u_clean, e_clean).ratio() >= 0.82
+    return False
+
+
 def grade_single_answer(problem: dict, user_ans: str) -> Tuple[bool, str]:
     if not user_ans.strip():
         return False, "Enter an answer before checking."
     norm_user = normalize_text(user_ans)
     for expected in [problem["expected_answer"]] + problem.get("accepted_answers", []):
-        if expected and (norm_user == normalize_text(expected) or try_sympy_check(user_ans, expected) is True):
+        if expected and (
+            norm_user == normalize_text(expected)
+            or _fuzzy_theory_match(user_ans, expected)
+            or try_sympy_check(user_ans, expected) is True
+        ):
             return True, ""
     return False, problem.get("hint", "Check your calculation and try again.")
 
@@ -2611,7 +2750,7 @@ def get_sample_sheet():
 
 
 @app.post("/api/check")
-async def check_work(file: UploadFile = File(...), language: str = Form("en-GB")):
+async def check_work(file: UploadFile = File(...), language: str = Form("en-GB"), force: bool = Form(False)):
     try:
         await asyncio.wait_for(_CHECK_LOCK.acquire(), timeout=20.0)
     except asyncio.TimeoutError:
@@ -2625,8 +2764,8 @@ async def check_work(file: UploadFile = File(...), language: str = Form("en-GB")
     t_req = time.monotonic()
     try:
         raw_bytes = await file.read()
-        cache_key = (hashlib.sha256(raw_bytes).hexdigest(), language)
-        cached = _cache_get(cache_key)
+        cache_key = (PIPELINE_VERSION, hashlib.sha256(raw_bytes).hexdigest(), language)
+        cached = None if force else _cache_get(cache_key)
 
         if cached is not None:
             _, filename, _ = await asyncio.to_thread(_prepare_upload, raw_bytes, session_id, file.filename or "", False)
