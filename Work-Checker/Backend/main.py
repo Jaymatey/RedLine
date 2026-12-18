@@ -44,7 +44,7 @@ except ImportError:
 # ---------------------------------------------------------------------------
 # NVIDIA NIM Configuration (only NVIDIA_API_KEY is required)
 # Guardrail: automatically ignore stale weak-model overrides (lightning/nano/mini)
-# Vision cascade: Qwen 4 35B VL -> Nemotron 3.5 Super VL 120B
+# Vision cascade: Nemotron 3.5 Super VL 120B -> Qwen 4 35B VL
 # Text cascade:   Nemotron 3.5 Super VL 120B -> Qwen 4 35B -> Nemotron 3 Ultra 550B
 # ---------------------------------------------------------------------------
 def _env_model(var_name: str, default: str) -> str:
@@ -58,10 +58,10 @@ NVIDIA_API_KEY = os.getenv("NVIDIA_API_KEY", "").strip()
 NVIDIA_BASE_URL = os.getenv(
     "NVIDIA_BASE_URL", "https://integrate.api.nvidia.com/v1/chat/completions"
 ).strip()
-NVIDIA_VISION_MODEL = _env_model("NVIDIA_VISION_MODEL", "qwen/qwen4-35b-a3b")
-NVIDIA_VISION_FALLBACK = _env_model(
-    "NVIDIA_VISION_FALLBACK", "nvidia/nemotron-3.5-super-vl-120b-a12b"
+NVIDIA_VISION_MODEL = _env_model(
+    "NVIDIA_VISION_MODEL", "nvidia/nemotron-3.5-super-vl-120b-a12b"
 )
+NVIDIA_VISION_FALLBACK = _env_model("NVIDIA_VISION_FALLBACK", "qwen/qwen4-35b-a3b")
 NVIDIA_TEXT_MODEL = _env_model(
     "NVIDIA_TEXT_MODEL", "nvidia/nemotron-3.5-super-vl-120b-a12b"
 )
@@ -93,7 +93,7 @@ ALLOWED_ORIGINS = [
 # Memory & image guardrails tuned for Render Free (512 MB RAM, 0.1 vCPU)
 MAX_UPLOAD_BYTES = 10 * 1024 * 1024
 MAX_FULL_IMAGE_DIM = 1600
-PIPELINE_VERSION = "v7-recheck-fix-seam"
+PIPELINE_VERSION = "v8-phone-fast-mathtype"
 MAX_AI_IMAGE_DIM = 1024
 MAX_ZOOM_CROP_WIDTH = 860
 MAX_CACHE_ENTRIES = 6
@@ -303,7 +303,7 @@ CORE GRADING RULES (ZERO FALSE POSITIVES):
    - NEVER write "Prove...", "Show that...", "Verify that...", or open-ended essay questions! Every question MUST ask for a concrete, typeable answer.
    - Solve BOTH problems completely from scratch inside practice_scratchpad FIRST, checking every sign, exponent, and coefficient, so expected_answer and accepted_answers are 100% verified.
    - NO-SPOILER RULE: Neither the questions nor the hints may mention or reveal what went wrong on the student's uploaded sheet. Keep each hint under 18 words, nudging only the next step for THAT micro-drill.
-   - CLEAN FORMATTING: Wrap math in single $...$ (NEVER $$...$$). Escape all backslashes properly in JSON. Never put a semicolon or colon right after the action verb (write "Simplify $...$", NOT "Simplify; $...$"). Use standard LaTeX ($\\sin^{-1}$, $\\cot^{-1}$) in prose, NEVER raw computer names like arcsin/arccot. Use PLAIN ASCII ONLY in expected_answer and accepted_answers (NEVER unicode × or superscripts like 10^{-3} inside expected_answer — write "1.256e-3 T" or "0.001256 T"). Keep answer_format_hint generic.
+   - CLEAN FORMATTING: Wrap math in single $...$ (NEVER $$...$$). Escape all backslashes properly in JSON. Never put a semicolon or colon right after the action verb (write "Simplify $...$", NOT "Simplify; $...$"). Use proper LaTeX math typography everywhere in question, hint, and hidden_explanation: write $\\theta$, $\\phi$, $\\alpha$, $\\beta$, $\\pi$, $\\Delta$, $\\mu$, $\\lambda$, $\\omega$, $\\sin^{-1}$, $\\cot^{-1}$, $\\frac{a}{b}$ (NEVER write plain English words like "theta", "phi", "alpha", "pi" or raw "arcsin"/"arccot" inside math expressions). Use PLAIN ASCII ONLY in expected_answer and accepted_answers (NEVER unicode × or superscripts like 10^{-3} inside expected_answer — write "1.256e-3 T" or "0.001256 T"). Keep answer_format_hint generic.
 
 6. REFERENCE RUBRIC (WHEN NO SYMPY LOG IS PRESENT):
    - Always fill `"reference_rubric"` FIRST before deciding `"has_error"`:
@@ -316,7 +316,7 @@ JSON SCHEMA:
 
 DRILL_PROMPT = """You are a precise STEM and Computer Science tutor. Generate EXACTLY TWO fresh, short, single-line, ATOMIC micro-drills (under 15 words each, NO newlines; hint under 18 words) isolating ONLY the specific weak error pattern—NOT long multi-step textbook problems.
 Keep each expected_answer short and easy to type (a number, simplified fraction, scientific notation, or single short algebraic term). NEVER write "Prove...", "Show that...", or open-ended questions—each problem MUST have a concrete, typeable answer.
-Solve and verify both answers step-by-step in practice_scratchpad first. Wrap math in single $...$ (NEVER $$...$$) with clean LaTeX ($\\sin^{-1}$, $\\cot^{-1}$, never raw arcsin/arccot). Write clean phrasing like "Simplify $...$" (no semicolon after the verb). Plain ASCII ONLY in expected_answer and accepted_answers (use e-notation like 1.2e-4 for small/large numbers, never unicode ×). Generic answer_format_hint only.
+Solve and verify both answers step-by-step in practice_scratchpad first. Wrap math in single $...$ (NEVER $$...$$) with proper LaTeX typography ($\\theta$, $\\phi$, $\\alpha$, $\\beta$, $\\pi$, $\\Delta$, $\\sin^{-1}$, $\\cot^{-1}$, $\\frac{a}{b}$ — NEVER plain words "theta"/"phi" or raw arcsin/arccot). Write clean phrasing like "Simplify $...$" (no semicolon after the verb). Plain ASCII ONLY in expected_answer and accepted_answers (use e-notation like 1.2e-4 for small/large numbers, never unicode ×). Generic answer_format_hint only.
 Output ONLY valid JSON:
 {"practice_scratchpad":str,"practice_problems":[{"id":1,"question":str,"answer_format_hint":str,"hint":str,"expected_answer":str,"accepted_answers":[str]},{"id":2,"question":str,"answer_format_hint":str,"hint":str,"expected_answer":str,"accepted_answers":[str]}]}"""
 
@@ -712,7 +712,13 @@ _W_LOCALS = {
     "arcsin": sp.asin, "arccos": sp.acos, "arctan": sp.atan, "arccot": sp.acot, "arcsec": sp.asec, "arccsc": sp.acsc,
     "sinh": sp.sinh, "cosh": sp.cosh, "tanh": sp.tanh, "exp": sp.exp, "pi": sp.pi, "e": sp.E, "E": sp.E,
 }
-_W_CHAR_MAP = str.maketrans({"π": "pi", "√": "sqrt", "×": "*", "÷": "/", "−": "-", "²": "^2", "³": "^3"})
+_W_CHAR_MAP = str.maketrans({
+    "π": "pi", "√": "sqrt", "×": "*", "÷": "/", "−": "-", "²": "^2", "³": "^3",
+    "θ": "theta", "φ": "phi", "ϕ": "phi", "α": "alpha", "β": "beta", "γ": "gamma",
+    "δ": "delta", "ε": "epsilon", "λ": "lambda", "μ": "mu", "ω": "omega", "σ": "sigma",
+    "τ": "tau", "ρ": "rho", "Δ": "Delta", "Φ": "Phi", "Ω": "Omega", "°": "",
+})
+_W_RE_LATEX_GREEK = re.compile(r"\\(alpha|beta|gamma|delta|epsilon|varepsilon|zeta|eta|theta|vartheta|iota|kappa|lambda|mu|nu|xi|pi|rho|sigma|tau|phi|varphi|chi|psi|omega|Delta|Theta|Lambda|Pi|Sigma|Phi|Psi|Omega)\b")
 _W_RE_WS = re.compile(r"\s+")
 _W_RE_TRAILING_C = re.compile(r"\+\s*c\s*$", re.IGNORECASE)
 _W_RE_LATEX_FRAC = re.compile(r"\\frac\s*\{([^{}]+)\}\s*\{([^{}]+)\}")
@@ -726,7 +732,7 @@ def _w_clean_math(expr_str):
     s = _W_RE_TRAILING_C.sub("", expr_str.strip()).translate(_W_CHAR_MAP)
     s = s.replace("$", "").replace("\\left", "").replace("\\right", "").replace("\\cdot", "*").replace("{", "(").replace("}", ")")
     s = _W_RE_LATEX_FRAC.sub(r"((\1)/(\2))", s)
-    s = _W_RE_LATEX_FUNC.sub(r"\1", s)
+    s = _W_RE_LATEX_GREEK.sub(r"\1", _W_RE_LATEX_FUNC.sub(r"\1", s))
     s = _W_RE_INV_TRIG_PAREN.sub(lambda m: f"a{m.group(1)}(", s)
     s = _W_RE_INV_TRIG_ARG.sub(lambda m: f"a{m.group(1)}({m.group(2)})", s)
     return _W_RE_ABS_BARS.sub(r"Abs(\1)", s).strip()
@@ -1240,7 +1246,7 @@ async def _llm_chat(
                 )
             except httpx.HTTPError as net_err:
                 last_status, last_text = 503, str(net_err)
-                _MODEL_COOLDOWN_UNTIL[model_name] = time.monotonic() + 90.0
+                _MODEL_COOLDOWN_UNTIL[model_name] = time.monotonic() + (240.0 if isinstance(net_err, httpx.TimeoutException) else 90.0)
                 if has_fallback_left:
                     print(f"--> {stage_label} ({model_name}) network/timeout error ({req_timeout:.0f}s); failing over...")
                     break
@@ -1388,7 +1394,7 @@ def _find_whitespace_seam_y(gray_small: Image.Image, target_frac: float, window_
     return best_y / sh
 
 
-def _make_zoomed_page_strips(orig_img: Optional[Image.Image], max_strip_w: int = 960) -> List[str]:
+def _make_zoomed_page_strips(orig_img: Optional[Image.Image], max_strip_w: int = 800, max_strip_h: int = 900) -> List[str]:
     """Split a portrait/tall page into 2 overlapping high-resolution zoomed halves (~0-58% and
     ~42-100%), snapping each interior cut onto the brightest whitespace gap between handwritten
     lines so no ink strokes are ever sliced in half."""
@@ -1406,14 +1412,15 @@ def _make_zoomed_page_strips(orig_img: Optional[Image.Image], max_strip_w: int =
     strips: List[str] = []
     for y1_frac, y2_frac in ((0.0, top_end_frac), (bot_start_frac, 1.0)):
         crop = orig_img.crop((0, round(y1_frac * h), w, round(y2_frac * h)))
-        if crop.width > max_strip_w:
+        if crop.width > max_strip_w or crop.height > max_strip_h:
+            scale = min(max_strip_w / max(1, crop.width), max_strip_h / max(1, crop.height))
             crop = crop.resize(
-                (max_strip_w, max(1, round(crop.height * (max_strip_w / crop.width)))),
+                (max(1, round(crop.width * scale)), max(1, round(crop.height * scale))),
                 _RESAMPLE_LANCZOS,
             )
         enh_crop = _enhance_handwriting_for_ai(crop); crop.close(); crop = enh_crop
         buf = io.BytesIO()
-        crop.save(buf, format="JPEG", quality=82)
+        crop.save(buf, format="JPEG", quality=78, optimize=True)
         strips.append(base64.b64encode(buf.getvalue()).decode("utf-8"))
         crop.close()
     return strips
@@ -2412,7 +2419,11 @@ async def call_cloud_llm(
     v_secondary = NVIDIA_VISION_CASCADE[1] if len(NVIDIA_VISION_CASCADE) > 1 else None
 
     if v_secondary:
-        raw_s1_a, raw_s1_b = await asyncio.gather(
+        # Stage 1A (primary, Nemotron-120B) reads the 2 zoomed halves; Stage 1B (secondary peer,
+        # Qwen4-35B) reads the single compact flattened overview in parallel so they don't compete
+        # for upload bandwidth or double-stall on NIM. Neither duplicates the other's model, and
+        # once Stage 1A finishes we wait at most +2.5s for Stage 1B before moving on immediately.
+        task_a = asyncio.create_task(
             _llm_chat(
                 client,
                 STAGE1_TRANSCRIBE_PROMPT,
@@ -2424,13 +2435,16 @@ async def call_cloud_llm(
                 stage_label="NVIDIA NIM Stage 1A",
                 raise_on_error=False,
                 preferred_model=v_primary,
-                timeout_override=22.0,
-            ),
+                allow_fallback=False,
+                timeout_override=26.0,
+            )
+        )
+        task_b = asyncio.create_task(
             _llm_chat(
                 client,
                 STAGE1_TRANSCRIBE_PROMPT,
-                s1_prompt_msg,
-                images=s1_images,
+                "Transcribe the complete problem statement as id=1 and every distinct mathematical, scientific, or code step top-to-bottom verbatim.",
+                images=[raw_b64_image],
                 max_tokens=3072,
                 json_mode=True,
                 thinking_level="LOW",
@@ -2438,9 +2452,20 @@ async def call_cloud_llm(
                 raise_on_error=False,
                 preferred_model=v_secondary,
                 allow_fallback=False,
-                timeout_override=16.0,
-            ),
+                timeout_override=14.0,
+            )
         )
+        raw_s1_a = await task_a
+        if raw_s1_a:
+            try:
+                raw_s1_b = await asyncio.wait_for(task_b, timeout=2.5)
+            except asyncio.TimeoutError:
+                task_b.cancel()
+                _MODEL_COOLDOWN_UNTIL[v_secondary] = time.monotonic() + 240.0
+                print(f"--> Stage 1B ({v_secondary}) trailed Stage 1A by >2.5s; skipping peer & cooling down 4m.")
+                raw_s1_b = ""
+        else:
+            raw_s1_b = await task_b
         if not raw_s1_a and not raw_s1_b:
             raw_s1_a = await _llm_chat(
                 client,
@@ -2788,27 +2813,83 @@ def _replace_call(text: str, func_name: str, fmt) -> str:
     return text
 
 
+_UNICODE_TO_LATEX = {
+    "θ": r"\theta ", "φ": r"\phi ", "ϕ": r"\varphi ", "α": r"\alpha ", "β": r"\beta ",
+    "γ": r"\gamma ", "δ": r"\delta ", "ε": r"\epsilon ", "λ": r"\lambda ", "μ": r"\mu ",
+    "π": r"\pi ", "ρ": r"\rho ", "σ": r"\sigma ", "τ": r"\tau ", "ω": r"\omega ",
+    "Δ": r"\Delta ", "Θ": r"\Theta ", "Λ": r"\Lambda ", "Π": r"\Pi ", "Σ": r"\Sigma ",
+    "Φ": r"\Phi ", "Ψ": r"\Psi ", "Ω": r"\Omega ", "∞": r"\infty ", "±": r"\pm ",
+    "≤": r"\le ", "≥": r"\ge ", "≠": r"\neq ", "≈": r"\approx ", "×": r"\times ",
+    "÷": r"\div ", "·": r"\cdot ", "°": r"^{\circ}", "²": "^2", "³": "^3", "−": "-",
+}
+_RE_LATEX_GREEK_WORDS = re.compile(
+    r"(?<!\\)\b(alpha|beta|gamma|delta|epsilon|varepsilon|zeta|theta|vartheta|kappa|lambda|mu|pi|rho|sigma|tau|phi|varphi|psi|omega|Gamma|Delta|Theta|Lambda|Pi|Sigma|Phi|Psi|Omega)\b"
+)
+_RE_LATEX_STD_FUNCS = re.compile(
+    r"(?<!\\)\b(sin|cos|tan|cot|sec|csc|sinh|cosh|tanh|ln|log|lim|exp)\b"
+)
+_RE_PROSE_GREEK_EXPR = re.compile(
+    r"\b(sin|cos|tan|cot|sec|csc|ln|log)\s*\(\s*([^()]{1,24})\s*\)|"
+    r"\b(alpha|beta|gamma|delta|epsilon|theta|lambda|omega|sigma|tau|rho|phi|psi|Delta|Theta|Lambda|Sigma|Phi|Omega)\b"
+)
+_RE_PROSE_BARE_LATEX_CMD = re.compile(
+    r"(\\(?:alpha|beta|gamma|delta|epsilon|theta|lambda|mu|pi|rho|sigma|tau|phi|psi|omega|Delta|Theta|Lambda|Pi|Sigma|Phi|Psi|Omega|infty|pm|le|ge|neq|approx|times|cdot)\b)"
+)
+_RE_LATEX_TEXT_SPLIT = re.compile(r"(\\text\{[^{}]*\})")
+
+
 def _normalize_latex_segment(expr: str) -> str:
     s = _RE_WS.sub(" ", expr.replace("\\\\", "\\")).strip()
+    for ch, rep in _UNICODE_TO_LATEX.items():
+        if ch in s:
+            s = s.replace(ch, rep)
     s = s.replace("**", "^").replace("<=", r" \le ").replace(">=", r" \ge ").replace("!=", r" \neq ").replace("+/-", r" \pm ").replace("+-", r" \pm ")
     s = _replace_call(_replace_call(s, "sqrt", lambda inner: f"\\sqrt{{{inner}}}"), "Abs", lambda inner: f"\\left|{inner}\\right|")
-    for pat, rep in (
-        (r"\b(?:asin|arcsin)\b", r"\\sin^{-1}"), (r"\b(?:acos|arccos)\b", r"\\cos^{-1}"),
-        (r"\b(?:atan|arctan)\b", r"\\tan^{-1}"), (r"\b(?:acot|arccot)\b", r"\\cot^{-1}"),
-        (r"\b(?:asec|arcsec)\b", r"\\sec^{-1}"), (r"\b(?:acsc|arccsc)\b", r"\\csc^{-1}"),
-    ):
-        s = re.sub(pat, rep, s)
-    s = re.sub(r"(?<=\d)\s*\*\s*(?=\d)", r" \\times ", s)
-    s = re.sub(r"(?<=\d)\s*\*\s*(?=[a-zA-Z\\(])", "", s)
-    s = re.sub(r"(?<=[a-zA-Z\)])\s*\*\s*(?=[a-zA-Z\\(])", r" \\cdot ", s)
+    chunks = _RE_LATEX_TEXT_SPLIT.split(s)
+    for ci, ch_txt in enumerate(chunks):
+        if ch_txt.startswith("\\text{"):
+            continue
+        c = ch_txt
+        for pat, rep in (
+            (r"\b(?:asin|arcsin)\b", r"\\sin^{-1}"), (r"\b(?:acos|arccos)\b", r"\\cos^{-1}"),
+            (r"\b(?:atan|arctan)\b", r"\\tan^{-1}"), (r"\b(?:acot|arccot)\b", r"\\cot^{-1}"),
+            (r"\b(?:asec|arcsec)\b", r"\\sec^{-1}"), (r"\b(?:acsc|arccsc)\b", r"\\csc^{-1}"),
+        ):
+            c = re.sub(pat, rep, c)
+        c = _RE_LATEX_GREEK_WORDS.sub(r"\\\1", c)
+        c = _RE_LATEX_STD_FUNCS.sub(r"\\\1", c)
+        c = re.sub(r"(?<=\d)\s*\*\s*(?=\d)", r" \\times ", c)
+        c = re.sub(r"(?<=\d)\s*\*\s*(?=[a-zA-Z\\(])", "", c)
+        c = re.sub(r"(?<=[a-zA-Z\)])\s*\*\s*(?=[a-zA-Z\\(])", r" \\cdot ", c)
+        chunks[ci] = c
+    s = "".join(chunks)
     return _RE_WS.sub(" ", re.sub(r"-\s*-\s*", "+ ", re.sub(r"\+\s*-\s*", "- ", s))).strip()
 
 
 def _polish_prose_math_terms(segment: str) -> str:
     parts = re.split(r"(\$[^$]+?\$)", segment)
     for idx, p in enumerate(parts):
-        if not (p.startswith("$") and p.endswith("$")):
-            parts[idx] = _RE_PROSE_ARC_FUNC.sub(lambda m: f"$\\{m.group(1).lower()}^{{-1}}$", p)
+        if p.startswith("$") and p.endswith("$"):
+            continue
+        p = _RE_PROSE_ARC_FUNC.sub(lambda m: f"$\\{m.group(1).lower()}^{{-1}}$", p)
+        p = _RE_PROSE_BARE_LATEX_CMD.sub(r"$\1$", p)
+
+        def _repl_prose_math(m: re.Match) -> str:
+            if m.group(1):
+                fn = m.group(1)
+                arg = _normalize_latex_segment(m.group(2))
+                return f"$\\{fn}({arg})$"
+            g = m.group(3)
+            start, end = m.span()
+            if (start > 0 and p[start - 1] == "-") or (end < len(p) and p[end] == "-"):
+                return g
+            return f"$\\{g}$"
+
+        sub_parts = re.split(r"(\$[^$]+?\$)", p)
+        for si, sp_txt in enumerate(sub_parts):
+            if not (sp_txt.startswith("$") and sp_txt.endswith("$")):
+                sub_parts[si] = _RE_PROSE_GREEK_EXPR.sub(_repl_prose_math, sp_txt)
+        parts[idx] = "".join(sub_parts)
     return "".join(parts)
 
 
