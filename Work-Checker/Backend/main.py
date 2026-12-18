@@ -192,7 +192,8 @@ Transcribe every logical problem statement and solution step cleanly in ONE comp
   * Keep EVERY distinct mathematical, physics, chemistry, or code step/equation as its own separate entry (id = 2, 3, ...). If one long equation wraps onto a continuation line (e.g. a trailing "× (...)" directly underneath), merge that wrapped continuation into the same equation entry.
   * Transcribe VERBATIM as clean plain text/LaTeX (or exact code):
     - Inspect EVERY glyph with extreme care: powers of 10 (e.g. 10^{-2} vs 10^{-3} vs 10^{-4} vs 10^{-6}), exponents, stacked fractions, inverse superscripts (^{-1} vs no ^{-1}), primes, subscripts, radicals, +/- signs, decimal points, physical units, chemical subscripts/charges, and code operators (=, ==, <=, <).
-    - Calibrate the student's handwriting across ALL lines (especially line 1 and the boxed/final answer) to disambiguate lookalike glyphs (open-top 4 vs 3/5/h/9 — especially in exponents like 10^{-4} vs 10^{-3} — and 2 vs z, 1 vs 7/l, 0 vs 6, 5 vs s, t vs +, u vs v, n vs h).
+    - Calibrate the student's handwriting across ALL lines (especially line 1 and the boxed/final answer) to disambiguate lookalike glyphs (open-top 4 vs 3/5/h/9 — especially in exponents like 10^{-4} vs 10^{-3} — 6 vs 5/0 — especially in array sizes like new int[6] vs new int[5] — and 2 vs z, 1 vs 7/l, 5 vs s, t vs +, u vs v, n vs h).
+    - For handwritten code (Java/C++/Python), ignore faint reverse-page bleed-through, and transcribe EVERY brace { and } faithfully—including an inline closing } written at the end of a statement line (e.g. 'return; }' or 'ST[pt] = ele; }').
     - NEVER silently auto-correct a student's mistake! Transcribe EXACTLY what the student wrote (wrong exponent, dropped sign, missing ^{-1}, wrong coefficient, wrong unit, or off-by-one loop bound).
 
 Output ONLY valid JSON:
@@ -308,6 +309,17 @@ LOGIC_RECHECK_PROMPT = """Adversarial logical & domain audit (first pass found N
 Ignore standard textbook constant approximations (pi = 3.14, g = 9.8/10). Do NOT dispute SymPy MATCH lines unless there is a concrete domain, root, sign, unit, or logic flaw. Never flag line [1].
 Output ONLY valid JSON:
 {"confirmed_clean":bool,"subject":"Mathematics"|"Physics"|"Chemistry"|"Biology"|"Computer Science","topic":str,"error_line_id":int|null,"reason":str|null}"""
+
+CLAIM_AUDIT_PROMPT = """You are visually auditing a claimed error on a student's handwritten STEM or Computer Science sheet (no SymPy proof was available).
+Compare the claimed error DIRECTLY against the actual ink strokes in the image—inspect BOTH the flagged line AND every earlier declaration/given line it relies on (for example: array size `new int[6]` vs `new int[5]`, initial variable values, inline closing braces `}` written at the end of a statement line like `return; }`, loop bounds `<` vs `<=`, signs, exponents, coefficients, and units).
+Ignore faint ink bleeding through from the back of the page.
+
+Decide:
+- If the claimed error is GENUINELY present in the student's actual handwriting, set "error_confirmed": true and "ocr_corrections": [].
+- If the claimed error is a FALSE ALARM caused by an OCR misread on the flagged line OR an earlier line (e.g. `new int[6]` misread as `new int[5]`, or a missed inline `}`), set "error_confirmed": false and list EVERY misread line in "ocr_corrections" with its exact verbatim text from the image.
+
+Output ONLY valid JSON:
+{"error_confirmed":bool,"ocr_corrections":[{"id":4,"text":"..."}],"reason":str}"""
 
 VERIFY_HARNESS = '''
 import math
@@ -1770,6 +1782,56 @@ async def _run_logic_recheck(
     return parsed
 
 
+async def _verify_claimed_error_visually(
+    client: httpx.AsyncClient,
+    b64_image: str,
+    transcription: str,
+    target_id: int,
+    explanation: str,
+) -> Optional[dict]:
+    """Visual guardrail for non-SymPy errors (CS code, Biology, Chemistry, conceptual sheets):
+    verifies against the actual handwriting that Stage 2's claimed error is NOT caused by an
+    OCR misread on the flagged line or an earlier declaration line (e.g. new int[6] vs new int[5])."""
+    raw = await _llm_chat(
+        client,
+        CLAIM_AUDIT_PROMPT,
+        (
+            f"Current transcription:\n\n{transcription}\n\n"
+            f"Claimed error on Line [{target_id}]: {explanation}\n\n"
+            f"Inspect the actual ink in the image for Line [{target_id}] and all earlier declaration/given lines it depends on. Output ONLY JSON."
+        ),
+        images=[b64_image],
+        max_tokens=1024,
+        json_mode=True,
+        thinking_level="LOW",
+        stage_label=f"NVIDIA NIM Claim Audit [{target_id}]",
+    )
+    parsed = _try_parse_json_with_key(raw, "error_confirmed")
+    print("--> Visual Claim Audit result:", parsed)
+    return parsed
+
+
+def _apply_ocr_corrections(transcription: str, corrections: list) -> Tuple[str, bool]:
+    updated, any_changed = transcription, False
+    if not isinstance(corrections, list):
+        return transcription, False
+    for item in corrections:
+        if not isinstance(item, dict):
+            continue
+        try:
+            ln_id = int(item.get("id"))
+        except (TypeError, ValueError):
+            continue
+        new_txt = str(item.get("text") or "").strip()
+        if ln_id < 1 or not new_txt:
+            continue
+        old_txt = _get_transcription_line(updated, ln_id)
+        if _normalize_math_diff(new_txt) != _normalize_math_diff(old_txt):
+            updated = _replace_transcription_line(updated, ln_id, new_txt)
+            any_changed = True
+    return updated, any_changed
+
+
 def _filter_verification_for_error(verification_out: str, confirmed_error_id: int) -> str:
     if not verification_out:
         return ""
@@ -1895,8 +1957,9 @@ async def _run_stage2(
         )
         think_lvl = "LOW"
     else:
+        reason_note = f"\nVisual audit note: {recheck_reason}" if recheck_reason else ""
         grade_msg = (
-            f"Literal line-by-line transcription of the student's work:\n\n{work_text}{verify_block}{lang_note}\n\n"
+            f"Literal line-by-line transcription of the student's work:\n\n{work_text}{verify_block}{reason_note}{lang_note}\n\n"
             "Identify the FIRST line with a genuine mathematical, scientific, or code error "
             "(NEVER pick the given problem statement [1], and NEVER flag standard textbook approximations like pi=3.14 or g=9.8/10). "
             "If an error exists, generate 2 short ATOMIC micro-drills isolating ONLY the exact broken micro-step (NEVER clone the full main question from Line [1], NEVER 'prove'/'show that'). Output ONLY the final JSON."
@@ -2142,6 +2205,35 @@ async def call_cloud_llm(
 
     content = await _run_stage2(client, transcription, verification_out, language=language)
     parsed = _try_parse_llm_json(content)
+
+    # Visual Claim Audit: when Stage 2 flags an error WITHOUT a SymPy MISMATCH backing it
+    # (e.g. CS code, Biology, conceptual Physics/Chemistry), verify the ink strokes first so an
+    # OCR misread (like `new int[6]` read as `new int[5]`) can NEVER trigger a false error!
+    if parsed and parsed.get("has_error") and not _find_first_mismatch_line(verification_out):
+        raw_ids = parsed.get("error_line_ids") or []
+        id_list = raw_ids if isinstance(raw_ids, list) else [raw_ids]
+        int_ids = [int(n) for item in id_list for n in re.findall(r"\d+", str(item)) if int(n) >= 2]
+        claimed_id = int_ids[0] if int_ids else (lines[-1]["id"] if lines else 2)
+        claimed_expl = str(parsed.get("hidden_explanation") or parsed.get("error_display_name") or "")
+        audit = await _verify_claimed_error_visually(client, raw_b64_image, transcription, claimed_id, claimed_expl)
+        if audit and not audit.get("error_confirmed", True):
+            corrected_t, changed = _apply_ocr_corrections(transcription, audit.get("ocr_corrections") or [])
+            if changed:
+                transcription = corrected_t
+                print("--> Claim Audit fixed OCR misread; re-grading corrected transcript:\n", transcription)
+                content = await _run_stage2(client, transcription, verification_out, language=language)
+                parsed = _try_parse_llm_json(content)
+            else:
+                refute_reason = str(audit.get("reason") or f"Visual audit confirmed Line [{claimed_id}] has no error.")
+                content = await _run_stage2(
+                    client,
+                    transcription,
+                    verification_out,
+                    recheck_reason=f"Visual audit CONFIRMED Line [{claimed_id}] is NOT an error ({refute_reason}). Check remaining lines carefully or return has_error=false.",
+                    language=language,
+                )
+                parsed = _try_parse_llm_json(content)
+
     if parsed and parsed.get("has_error"):
         raw_ids = parsed.get("error_line_ids") or []
         id_list = raw_ids if isinstance(raw_ids, list) else [raw_ids]
