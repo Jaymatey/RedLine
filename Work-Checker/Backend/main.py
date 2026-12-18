@@ -40,6 +40,13 @@ try:
 except ImportError:
     pass
 
+
+# ---------------------------------------------------------------------------
+# NVIDIA NIM Configuration (only NVIDIA_API_KEY is required)
+# Guardrail: automatically ignore stale weak-model overrides (lightning/nano/mini)
+# Vision cascade: Qwen 4 35B VL -> Nemotron 3.5 Super VL 120B
+# Text cascade:   Nemotron 3.5 Super VL 120B -> Qwen 4 35B -> Nemotron 3 Ultra 550B
+# ---------------------------------------------------------------------------
 def _env_model(var_name: str, default: str) -> str:
     val = os.getenv(var_name, "").strip()
     if not val or any(w in val.lower() for w in ("lightning", "nano", "mini")):
@@ -49,14 +56,19 @@ def _env_model(var_name: str, default: str) -> str:
 
 NVIDIA_API_KEY = os.getenv("NVIDIA_API_KEY", "").strip()
 NVIDIA_BASE_URL = os.getenv(
-    "NVIDIA_BASE_URL",
-    "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions",
+    "NVIDIA_BASE_URL", "https://integrate.api.nvidia.com/v1/chat/completions"
 ).strip()
-NVIDIA_VISION_MODEL = _env_model("NVIDIA_VISION_MODEL", "gemma-4-26b-a4b-it")
-NVIDIA_VISION_FALLBACK = _env_model("NVIDIA_VISION_FALLBACK", "gemma-4-26b-a4b-it")
-NVIDIA_TEXT_MODEL = _env_model("NVIDIA_TEXT_MODEL", "gemma-4-26b-a4b-it")
-NVIDIA_TEXT_FALLBACK = _env_model("NVIDIA_TEXT_FALLBACK", "gemma-4-26b-a4b-it")
-NVIDIA_TEXT_FALLBACK_2 = _env_model("NVIDIA_TEXT_FALLBACK_2", "gemma-4-26b-a4b-it")
+NVIDIA_VISION_MODEL = _env_model(
+    "NVIDIA_VISION_MODEL", "nvidia/nemotron-3.5-super-vl-120b-a12b"
+)
+NVIDIA_VISION_FALLBACK = _env_model("NVIDIA_VISION_FALLBACK", "qwen/qwen4-35b-a3b")
+NVIDIA_TEXT_MODEL = _env_model(
+    "NVIDIA_TEXT_MODEL", "nvidia/nemotron-3.5-super-vl-120b-a12b"
+)
+NVIDIA_TEXT_FALLBACK = _env_model("NVIDIA_TEXT_FALLBACK", "qwen/qwen4-35b-a3b")
+NVIDIA_TEXT_FALLBACK_2 = _env_model(
+    "NVIDIA_TEXT_FALLBACK_2", "nvidia/nemotron-3-ultra-550b-a55b"
+)
 NVIDIA_ENABLE_THINKING = os.getenv("NVIDIA_ENABLE_THINKING", "false").strip().lower() in (
     "1",
     "true",
@@ -78,6 +90,7 @@ ALLOWED_ORIGINS = [
     o.strip() for o in os.getenv("ALLOWED_ORIGINS", "*").split(",") if o.strip()
 ]
 
+# Memory & image guardrails tuned for Render Free (512 MB RAM, 0.1 vCPU)
 MAX_UPLOAD_BYTES = 10 * 1024 * 1024
 MAX_FULL_IMAGE_DIM = 1600
 PIPELINE_VERSION = "v9-prose-math-fix"
@@ -170,6 +183,9 @@ _RE_UNSOLVABLE_DRILL = re.compile(
 )
 _RE_NON_ANSWER = re.compile(r"^(?:proved|proven|qed|q\.e\.d\.|shown|verified|true|n/a|none)$", re.IGNORECASE)
 
+# ---------------------------------------------------------------------------
+# Universal STEM Prompts (Domain-General, Neuro-Symbolic Grounded)
+# ---------------------------------------------------------------------------
 STAGE1_TRANSCRIBE_PROMPT = """You are reading a student's handwritten or typed STEM or Computer Science solution sheet from top to bottom.
 If two images are provided, Image 1 is the HIGH-RESOLUTION ZOOMED TOP HALF and Image 2 is the HIGH-RESOLUTION ZOOMED BOTTOM HALF of the exact same page with a slight vertical overlap in the middle—read EVERY line directly from these zoomed halves and deduplicate any overlapping middle line cleanly so every line appears exactly once in strict top-to-bottom order.
 
