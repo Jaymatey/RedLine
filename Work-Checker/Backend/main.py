@@ -91,8 +91,8 @@ ALLOWED_ORIGINS = [
 
 # Memory & image guardrails tuned for Render Free (512 MB RAM, 0.1 vCPU)
 MAX_UPLOAD_BYTES = 10 * 1024 * 1024
-MAX_FULL_IMAGE_DIM = 1400
-MAX_AI_IMAGE_DIM = 1048
+MAX_FULL_IMAGE_DIM = 1200
+MAX_AI_IMAGE_DIM = 1024
 MAX_ZOOM_CROP_WIDTH = 860
 MAX_CACHE_ENTRIES = 6
 MAX_STORED_UPLOADS = 15
@@ -212,8 +212,8 @@ Output ONLY valid JSON:
 VERIFY_PROMPT = (
     "Write ONE compact, executable Python 3 SymPy verification script covering EVERY computational/mathematical step line [2]..[N] "
     "(plain integer keys matching EXACT [k] line numbers, literal student expressions/numbers—NEVER fix student mistakes, Rational(p, q) for fractions, ** for powers, ZERO comments).\n"
-    "Pre-imported globals (call helpers directly WITHOUT any sp. prefix!): sp, math, Latin/Greek symbols (a..z, A..Z, alpha..tau, C1..C3, mu0, eps0), "
-    "trig/inverse-trig (sin..csc, asin..acsc, arcsin..arccsc), hyperbolic, log/ln/sqrt/exp/pi/e/E/Rational/Abs/diff/integrate/limit/oo/factorial/binomial, and 5 helpers:\n"
+    "Pre-imported globals (call helpers directly WITHOUT any sp. prefix!): sp, math, Latin/Greek symbols (a..z, A..W, alpha..sigma), "
+    "trig/inverse-trig (sin..csc, asin..acsc, arcsin..arccsc), hyperbolic, log/ln/sqrt/exp/pi/E/Rational/Abs/diff/integrate/limit/oo/factorial/binomial, and 5 helpers:\n"
     "1. Indefinite integral (NEVER call symbolic integrate manually—pass raw integrand for 'integral' steps and antiderivative for 'result' steps; for u-substitution steps, substitute u back in terms of x or pass subs={u: g(x)}): verify_integral(integrand, {k: ('integral'|'result', expr), ...}, var=x, subs=None)\n"
     "2. Explicit derivative (single function y = f(x)): verify_derivative(original_expr, {k: expr, ...}, var=x)\n"
     "   - Pass RHS expression verbatim; use diff(...) when the student writes an unevaluated d(...)/dx.\n"
@@ -305,7 +305,7 @@ a, b, c, d, f, g, h, i, j, k, l, m, n, o, p, q, r, s, t, u, v, w, x, y, z = sp.s
     "a b c d f g h i j k l m n o p q r s t u v w x y z", real=True
 )
 A, B, C, D, F, G, H, I, J, K, L, M, N, P, Q, R, S, T, U, V, W, X, Y, Z = sp.symbols(
-    "A B C D F G H I J K L M N P Q R S T U V W X Y Z", real=True
+    "A B C D F G H I J K L M N P Q R T U V W X Y Z", real=True
 )
 alpha, beta, gamma, delta, epsilon, theta, phi, psi, omega, lam, mu, rho, sigma, tau = sp.symbols(
     "alpha beta gamma delta epsilon theta phi psi omega lam mu rho sigma tau", real=True
@@ -439,6 +439,7 @@ def _apply_integral_subs(expr, kind, var, subs_map):
     if not subs_map:
         return expr, False
     by_name = {(sk.name if hasattr(sk, "name") else str(sk)): sp.sympify(sv) for sk, sv in subs_map.items()}
+    # Check if expr references any substituted variable (e.g. u = 3*x)
     expr_syms = {s.name for s in expr.free_symbols}
     for it in expr.atoms(sp.Integral):
         for lim in it.limits:
@@ -451,6 +452,7 @@ def _apply_integral_subs(expr, kind, var, subs_map):
     sub_sym = sp.Symbol(matched_sub, real=True)
     if kind == "result":
         return _apply_subs(expr, by_name), False
+    # Integral step in dummy var u: apply chain rule (d/du [expr] * du/dx) or (raw_integrand(u) * du/dx)
     base_u = _diff_by_name(_strip_abs(expr), sub_sym) if expr.has(sp.Integral) else expr
     return _apply_subs(base_u, by_name) * _diff_by_name(sub_expr, var), True
 
@@ -1626,8 +1628,8 @@ async def _zoom_verify_single_line(
         ZOOM_LINE_PROMPT,
         zoom_user_msg,
         images=crop_b64_list,
-        max_tokens=2048,
-        thinking_level="HIGH",
+        max_tokens=1024,
+        thinking_level="LOW",
         stage_label="NVIDIA NIM Zoom",
     )
     if not zoomed_line:
@@ -1711,6 +1713,34 @@ def _filter_verification_for_error(verification_out: str, confirmed_error_id: in
     return "\n".join(out).strip()
 
 
+def _merge_verification_after_edit(prev_ver: str, new_ver: str, edited_id: int) -> str:
+    """Keep already-verified results for lines < edited_id (which were NOT modified),
+    and take fresh verification lines >= edited_id from new_ver so a Stage 1.5 re-run
+    can NEVER regress an earlier valid line and jump backwards."""
+    if not prev_ver:
+        return new_ver
+    if not new_ver:
+        return prev_ver
+
+    def _split_blocks(log: str):
+        blocks, cur_id, cur_lines = [], None, []
+        for raw in log.splitlines():
+            m = _RE_STATUS_LINE.match(raw.strip())
+            if m:
+                if cur_id is not None:
+                    blocks.append((cur_id, cur_lines))
+                cur_id, cur_lines = int(m.group(1)), [raw]
+            elif cur_id is not None and raw.lstrip().startswith("->"):
+                cur_lines.append(raw)
+        if cur_id is not None:
+            blocks.append((cur_id, cur_lines))
+        return blocks
+
+    kept = [ln for k, lns in _split_blocks(prev_ver) if k < edited_id for ln in lns]
+    fresh = [ln for k, lns in _split_blocks(new_ver) if k >= edited_id for ln in lns]
+    return "\n".join(kept + fresh).strip() or new_ver
+
+
 def _enforce_confirmed_error(content: str, confirmed_error_id: int, transcription: str) -> str:
     parsed = _try_parse_llm_json(content)
     if parsed is None:
@@ -1739,7 +1769,7 @@ def _is_solvable_problem(p: dict) -> bool:
     ans = str(p.get("expected_answer") or "").strip()
     if not q or not ans:
         return False
-    if _RE_UNSOLVABLE_DRILL.search(q) or _RE_NON_ANSWER.match(ans):
+    if _RE_UNSOLVABLE_DRILL.search(q) or _RE_NON_ANSWER.match(ans) or "∫" in ans or "\\int" in ans:
         return False
     return True
 
@@ -1916,15 +1946,16 @@ async def call_cloud_llm(
 
         new_ver = await _run_stage15(client, updated)
         if new_ver and _line_is_match(new_ver, bad_id):
-            transcription, verification_out = updated, new_ver
+            transcription = updated
+            verification_out = _merge_verification_after_edit(verification_out, new_ver, bad_id)
             print(f"--> Zoom fixed misread on Line [{bad_id}] -> MATCH!")
         else:
-            if new_ver:
-                transcription, verification_out = updated, new_ver
-            next_bad = _find_first_mismatch_line(verification_out)
-            if next_bad is not None and next_bad != bad_id and next_bad not in checked_zoom:
-                continue
-            confirmed_bad_id = next_bad or bad_id
+            # Line bad_id STILL fails after Zoom-Verify -> confirmed error on bad_id!
+            # NEVER overwrite earlier MATCH lines (< bad_id) or jump backwards.
+            if new_ver and (_find_first_mismatch_line(new_ver) or bad_id) >= bad_id:
+                transcription = updated
+                verification_out = _merge_verification_after_edit(verification_out, new_ver, bad_id)
+            confirmed_bad_id = bad_id
             print(f"--> Confirmed error on Line [{confirmed_bad_id}]; early-exiting.")
             break
 
