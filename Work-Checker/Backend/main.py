@@ -24,7 +24,7 @@ import httpx
 from fastapi import FastAPI, File, Form, HTTPException, Response, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
-from PIL import Image, ImageDraw, ImageEnhance, ImageFile, ImageFilter, ImageFont, ImageOps
+from PIL import Image, ImageDraw, ImageFile, ImageFilter, ImageFont, ImageOps
 from pydantic import BaseModel
 
 from db import get_conn, init_db
@@ -61,6 +61,8 @@ GEMINI_TEXT_MODEL = _env_model("GEMINI_TEXT_MODEL", "gemini-4-hydrogen")
 GEMINI_TEXT_FALLBACK = _env_model("GEMINI_TEXT_FALLBACK", "gemini-3.8-flash")
 GEMINI_TEXT_FALLBACK_2 = _env_model("GEMINI_TEXT_FALLBACK_2", "gemini-3.5-flash-lite")
 
+GEMINI_FAST_MODEL = _env_model("GEMINI_FAST_MODEL", "gemini-3.5-flash-lite")
+
 GEMINI_DEEP_THINKING = os.getenv("GEMINI_DEEP_THINKING", "false").strip().lower() in (
     "1",
     "true",
@@ -81,18 +83,27 @@ GEMINI_TEXT_CASCADE = [
     )
     if m
 ]
+GEMINI_FAST_CASCADE = [
+    m
+    for m in dict.fromkeys(
+        (GEMINI_FAST_MODEL, GEMINI_VISION_MODEL, GEMINI_VISION_FALLBACK)
+    )
+    if m
+]
 
 ALLOWED_ORIGINS = [
     o.strip() for o in os.getenv("ALLOWED_ORIGINS", "*").split(",") if o.strip()
 ]
 
 MAX_UPLOAD_BYTES = 10 * 1024 * 1024
-MAX_FULL_IMAGE_DIM = 1900
-MAX_AI_IMAGE_DIM = 1600
-MAX_ZOOM_CROP_WIDTH = 1280
-MAX_CACHE_ENTRIES = 6
+MAX_FULL_IMAGE_DIM = 1800
+MAX_AI_IMAGE_DIM = 1440
+MAX_ZOOM_CROP_WIDTH = 1200
+MAX_CACHE_ENTRIES = 12
 MAX_STORED_UPLOADS = 15
 SYMPY_WORKER_MAX_CALLS = 15
+REQUEST_SOFT_BUDGET_S = 24.0
+REQUEST_HARD_TIMEOUT_S = 35.0
 
 LANGUAGE_INSTRUCTIONS = {
     "en-GB": "Use British English spelling and terminology (e.g. 'factorise', 'brackets', 'centre').",
@@ -129,12 +140,6 @@ _RE_HARD_OPS = re.compile(
     r"|d/d[a-z]|\b(?:def|for|while|class|return)\b",
     re.IGNORECASE,
 )
-_RE_LOGIC_RISK = re.compile(
-    r"(?:<=|>=|<|>|\\le\b|\\ge\b|\\neq\b|\\pm\b|±|\\sqrt\b|\\int_|\\lim\b|\\sum_|=\s*0\b|\b0\s*=|"
-    r"\b(?:solve|roots?|domain|range|inequality|prove|show\s+that|def|for|while|if|elif|else|return|class|true|false|and|or|not|xor)\b|"
-    r"\b\d+(?:\.\d+)?\s*(?:m/s|km/h|m/s\^2|kg|mol|kJ|Pa|Hz|ohm|°C|ms|cm|mm|km|mL|g|L|J|W|N|V|A|K|s|Wb|T)\b)",
-    re.IGNORECASE,
-)
 _RE_STATUS_LINE = re.compile(r"Line\s*\[?(?:line\s*)?(\d+)\]?\s*:\s*(MATCH|MISMATCH)\b", re.IGNORECASE)
 _RE_MATCH_LINE = re.compile(r"Line\s*\[?(?:line\s*)?(\d+)\]?\s*:\s*MATCH\b", re.IGNORECASE)
 _RE_SKIP_LINE = re.compile(r"Line\s*\[?(?:line\s*)?\d+\]?\s*:\s*SKIP\b", re.IGNORECASE)
@@ -146,7 +151,6 @@ _RE_JSON_LATEX_COLLISION = re.compile(
 )
 _RE_JSON_BAD_ESCAPE = re.compile(r'(?<!\\)\\(?!["\\/bfnrtu])')
 _RE_WS = re.compile(r"\s+")
-_RE_ALNUM_TOKENS = re.compile(r"[a-z0-9]+")
 _RE_MISTAKE_NOISE = re.compile(r"\\(?:left|right|cdot|times|frac|dfrac|tfrac|log|ln|,|;|quad)\b")
 _RE_NON_ALNUM = re.compile(r"[^a-z0-9]+")
 _RE_CODE_SPLIT = re.compile(r"(`{1,3}[^`]+`{1,3})")
@@ -769,7 +773,7 @@ for _raw in sys.stdin:
         _code = _req["code"]
         _ns = dict(_BASE_NS)
         sys.stdout, sys.stderr = _buf_out, _buf_err
-        signal.alarm(7)
+        signal.alarm(6)
         exec(_code, _ns, _ns)
         _ok = True
     except Exception as _e:
@@ -885,7 +889,7 @@ class _SympyWorker:
             self._kill_locked()
             return None
 
-    def run(self, code: str, timeout: float = 10.0) -> Tuple[str, str]:
+    def run(self, code: str, timeout: float = 8.0) -> Tuple[str, str]:
         with self._lock:
             resp = self._exchange_locked({"mode": "verify", "code": code}, timeout)
             if resp is None:
@@ -900,7 +904,7 @@ class _SympyWorker:
                 print("--> SymPy runtime note:", err.splitlines()[-1])
             return out, err
 
-    def grade_equiv(self, user_ans: str, expected_ans: str, timeout: float = 5.0) -> Optional[bool]:
+    def grade_equiv(self, user_ans: str, expected_ans: str, timeout: float = 4.0) -> Optional[bool]:
         with self._lock:
             resp = self._exchange_locked(
                 {"mode": "grade", "user_ans": user_ans, "expected_ans": expected_ans},
@@ -917,7 +921,7 @@ _TABLE_COLS: Dict[str, Set[str]] = {}
 _MODEL_COOLDOWN_UNTIL: Dict[str, float] = {}
 _DISABLED_MODELS: Set[str] = set()
 _ANALYSIS_CACHE: "OrderedDict[Tuple[str, str], Tuple[Optional[list], str, str]]" = OrderedDict()
-_CHECK_LOCK = asyncio.Semaphore(1)
+_CHECK_LOCK = asyncio.Semaphore(2)
 
 
 def _cache_get(key: Tuple[str, str]):
@@ -956,8 +960,8 @@ async def lifespan(_app: FastAPI):
     global _http_client
     init_db()
     _refresh_table_cols()
-    timeout = httpx.Timeout(connect=10.0, read=110.0, write=30.0, pool=10.0)
-    limits = httpx.Limits(max_keepalive_connections=8, max_connections=16)
+    timeout = httpx.Timeout(connect=6.0, read=25.0, write=15.0, pool=6.0)
+    limits = httpx.Limits(max_keepalive_connections=10, max_connections=20)
     _http_client = httpx.AsyncClient(timeout=timeout, limits=limits)
     _sympy_worker.warm_async()
     try:
@@ -1065,24 +1069,16 @@ def _split_data_uri(b64_img: str) -> Tuple[str, str]:
     return "image/jpeg", b64_img
 
 
-def _resolve_thinking_level(model_name: str, requested_level: str, stage_label: str) -> str:
+def _resolve_thinking_level(model_name: str, requested_level: str) -> str:
     low_name = model_name.lower()
-    lvl = (requested_level or "LOW").lower()
-    lbl = (stage_label or "").lower()
-
-    # Step down aggressive thinking on latency-sensitive stages unless GEMINI_DEEP_THINKING=true
-    if not GEMINI_DEEP_THINKING and "repair" not in lbl:
-        if lvl == "high":
-            lvl = "medium"
-        elif lvl == "medium":
-            lvl = "low"
-
-    # Keep Flash-Lite genuinely fast; never send "minimal" to Gemini 4 (causes HTTP 400)
+    lvl = (requested_level or "low").lower()
     if "flash-lite" in low_name:
-        if lvl == "low" and any(k in lbl for k in ("locate", "zoom", "drill")):
-            return "minimal"
         return "low"
-    return lvl
+    # Default to "low" across all stages for sub-25s total latency without losing accuracy;
+    # set GEMINI_DEEP_THINKING=true to allow "medium" on requested HIGH stages.
+    if not GEMINI_DEEP_THINKING:
+        return "low"
+    return "medium" if lvl in ("medium", "high") else "low"
 
 
 def _build_gemini_generation_config(
@@ -1096,16 +1092,11 @@ def _build_gemini_generation_config(
     low_name = model_name.lower()
     lvl = (thinking_level or "low").lower()
 
-    if lvl == "high":
-        out_tokens = max(max_tokens, 16384)
-    elif lvl == "medium":
-        out_tokens = max(max_tokens, 8192)
-    else:
-        out_tokens = max(max_tokens, 4096)
-
+    out_tokens = max(max_tokens, 8192 if lvl == "medium" else 4096)
     gen_cfg: dict = {"maxOutputTokens": out_tokens}
 
-    if lvl in ("minimal", "low"):
+    # Gemini 3.8 / Gemini 4 reject or discourage temperature; only set on Gemini 2.5.
+    if "gemini-2.5" in low_name and lvl == "low":
         gen_cfg["temperature"] = 0.15
 
     if json_mode:
@@ -1115,7 +1106,7 @@ def _build_gemini_generation_config(
         gen_cfg["mediaResolution"] = "MEDIA_RESOLUTION_HIGH"
 
     if "gemini-2.5" in low_name:
-        budget_map = {"minimal": 0, "low": 1024, "medium": 4096, "high": 8192}
+        budget_map = {"low": 1024, "medium": 3072, "high": 6144}
         gen_cfg["thinkingConfig"] = {"thinkingBudget": budget_map.get(lvl, 1024)}
     elif "gemini-3" in low_name or "gemini-4" in low_name:
         gen_cfg["thinkingConfig"] = {"thinkingLevel": lvl}
@@ -1147,8 +1138,10 @@ async def _llm_chat(
     max_tokens: int = 4096,
     json_mode: bool = False,
     thinking_level: str = "LOW",
+    fast_cascade: bool = False,
     stage_label: str = "Gemini",
     raise_on_error: bool = False,
+    deadline: Optional[float] = None,
 ) -> str:
     api_key = (
         GEMINI_API_KEY
@@ -1163,14 +1156,14 @@ async def _llm_chat(
 
     user_parts: List[dict] = []
     if images:
-        ordered = list(GEMINI_VISION_CASCADE)
+        ordered = list(GEMINI_FAST_CASCADE if fast_cascade else GEMINI_VISION_CASCADE)
         for b64_img in images:
             mime_type, raw_b64 = _split_data_uri(b64_img)
             user_parts.append(
                 {"inlineData": {"mimeType": mime_type, "data": raw_b64}}
             )
     else:
-        ordered = list(GEMINI_TEXT_CASCADE)
+        ordered = list(GEMINI_FAST_CASCADE if fast_cascade else GEMINI_TEXT_CASCADE)
     user_parts.append({"text": user_content})
 
     now = time.monotonic()
@@ -1195,7 +1188,7 @@ async def _llm_chat(
 
     for m_idx, model_name in enumerate(models_to_try):
         url = f"{GEMINI_BASE_URL}/models/{model_name}:generateContent"
-        eff_lvl = _resolve_thinking_level(model_name, thinking_level, stage_label)
+        eff_lvl = _resolve_thinking_level(model_name, thinking_level)
         gen_cfg = _build_gemini_generation_config(
             model_name,
             max_tokens=max_tokens,
@@ -1211,9 +1204,22 @@ async def _llm_chat(
             payload["systemInstruction"] = {"parts": [{"text": system_prompt}]}
 
         has_fallback_left = m_idx < len(models_to_try) - 1
-        req_timeout = 85.0 if eff_lvl in ("medium", "high") else 60.0
+        base_timeout = (14.0 if images else 11.0) if has_fallback_left else 18.0
+        if eff_lvl == "medium":
+            base_timeout += 3.0
 
         for attempt in range(2):
+            req_timeout = base_timeout
+            if deadline is not None:
+                rem = deadline - time.monotonic()
+                if rem <= 1.2:
+                    if not has_fallback_left or m_idx > 0:
+                        req_timeout = 6.0
+                    else:
+                        req_timeout = 5.0
+                else:
+                    req_timeout = min(base_timeout, max(4.0, rem))
+
             try:
                 resp = await client.post(
                     url, headers=headers, json=payload, timeout=req_timeout
@@ -1221,26 +1227,21 @@ async def _llm_chat(
             except httpx.HTTPError as net_err:
                 err_name = type(net_err).__name__
                 last_status, last_text = 503, f"{err_name}: {net_err}"
-                if (
-                    isinstance(net_err, httpx.TimeoutException)
-                    and attempt == 0
-                    and eff_lvl in ("medium", "high")
-                    and "thinkingConfig" in payload["generationConfig"]
-                ):
-                    eff_lvl = "low"
-                    if "gemini-2.5" in model_name.lower():
-                        payload["generationConfig"]["thinkingConfig"] = {"thinkingBudget": 1024}
-                    else:
-                        payload["generationConfig"]["thinkingConfig"] = {"thinkingLevel": "low"}
-                    req_timeout = 60.0
-                    print(f"--> {stage_label} ({model_name}) {err_name}; retrying once at low thinking...")
-                    continue
-                _MODEL_COOLDOWN_UNTIL[model_name] = time.monotonic() + 30.0
+                _MODEL_COOLDOWN_UNTIL[model_name] = time.monotonic() + 20.0
                 if has_fallback_left:
-                    print(f"--> {stage_label} ({model_name}) {err_name}; cooling down 30s & failing over...")
+                    print(f"--> {stage_label} ({model_name}) {err_name} after {req_timeout:.0f}s; instant failover...")
                     break
-                await asyncio.sleep(1.5)
-                continue
+                if attempt == 0 and (deadline is None or (deadline - time.monotonic()) > 4.0):
+                    if eff_lvl != "low" and "thinkingConfig" in payload["generationConfig"]:
+                        eff_lvl = "low"
+                        payload["generationConfig"]["thinkingConfig"] = (
+                            {"thinkingBudget": 1024}
+                            if "gemini-2.5" in model_name.lower()
+                            else {"thinkingLevel": "low"}
+                        )
+                    await asyncio.sleep(0.6)
+                    continue
+                break
 
             if resp.status_code == 200:
                 data = resp.json()
@@ -1259,7 +1260,7 @@ async def _llm_chat(
                 last_text = f"Empty content (finishReason={finish_reason})"
                 if attempt == 0:
                     payload["generationConfig"]["maxOutputTokens"] = max(
-                        16384, int(payload["generationConfig"].get("maxOutputTokens", 8192))
+                        12288, int(payload["generationConfig"].get("maxOutputTokens", 4096))
                     )
                     payload["generationConfig"].pop("thinkingConfig", None)
                     continue
@@ -1282,22 +1283,22 @@ async def _llm_chat(
                     detail="Google Gemini rejected GEMINI_API_KEY. Check your key at aistudio.google.com.",
                 )
 
-            if resp.status_code == 400:
+            if resp.status_code == 400 and attempt == 0:
                 stripped = False
-                if "mediaresolution" in low_err and "mediaResolution" in payload["generationConfig"]:
-                    payload["generationConfig"].pop("mediaResolution", None)
-                    stripped = True
-                if "thinking" in low_err and "thinkingConfig" in payload["generationConfig"]:
-                    payload["generationConfig"].pop("thinkingConfig", None)
-                    stripped = True
-                if not stripped and (
-                    "mediaResolution" in payload["generationConfig"]
-                    or "thinkingConfig" in payload["generationConfig"]
+                for key_name, trigger in (
+                    ("temperature", "temperature"),
+                    ("mediaResolution", "mediaresolution"),
+                    ("thinkingConfig", "thinking"),
                 ):
-                    payload["generationConfig"].pop("mediaResolution", None)
-                    payload["generationConfig"].pop("thinkingConfig", None)
-                    stripped = True
-                if stripped and attempt == 0:
+                    if trigger in low_err and key_name in payload["generationConfig"]:
+                        payload["generationConfig"].pop(key_name, None)
+                        stripped = True
+                if not stripped:
+                    for key_name in ("temperature", "mediaResolution", "thinkingConfig"):
+                        if key_name in payload["generationConfig"]:
+                            payload["generationConfig"].pop(key_name, None)
+                            stripped = True
+                if stripped:
                     continue
 
             if resp.status_code in (403, 404):
@@ -1318,24 +1319,26 @@ async def _llm_chat(
                 )
                 if is_tier_zero:
                     _DISABLED_MODELS.add(model_name)
-                    print(f"--> {stage_label} ({model_name}) paid-tier only; permanently disabling & skipping...")
+                    print(f"--> {stage_label} ({model_name}) paid-tier only; disabling & skipping...")
                     break
-                _MODEL_COOLDOWN_UNTIL[model_name] = time.monotonic() + 45.0
+                _MODEL_COOLDOWN_UNTIL[model_name] = time.monotonic() + 30.0
                 if has_fallback_left:
                     print(f"--> {stage_label} ({model_name}) 429 rate limit; instant failover...")
                     break
-                wait_s = 2.5 * (attempt + 1)
-                print(f"--> {stage_label} ({model_name}) 429; retrying in {wait_s:.1f}s...")
-                await asyncio.sleep(wait_s)
-                continue
+                if attempt == 0 and (deadline is None or (deadline - time.monotonic()) > 4.0):
+                    await asyncio.sleep(1.2)
+                    continue
+                break
 
             if resp.status_code in (500, 502, 503, 504):
-                _MODEL_COOLDOWN_UNTIL[model_name] = time.monotonic() + 45.0
+                _MODEL_COOLDOWN_UNTIL[model_name] = time.monotonic() + 30.0
                 if has_fallback_left:
-                    print(f"--> {stage_label} ({model_name}) HTTP {resp.status_code}; cooling down 45s & failing over...")
+                    print(f"--> {stage_label} ({model_name}) HTTP {resp.status_code}; instant failover...")
                     break
-                await asyncio.sleep(1.5 * (attempt + 1))
-                continue
+                if attempt == 0 and (deadline is None or (deadline - time.monotonic()) > 4.0):
+                    await asyncio.sleep(1.0)
+                    continue
+                break
 
             print(f"--> {stage_label} ({model_name}) HTTP {resp.status_code}: {last_text}")
             break
@@ -1411,7 +1414,7 @@ def _make_ruler_overlay_b64(orig_img: Image.Image) -> str:
 
     out = Image.alpha_composite(rgba, overlay).convert("RGB")
     buf = io.BytesIO()
-    out.save(buf, format="JPEG", quality=88, subsampling=0)
+    out.save(buf, format="JPEG", quality=86, subsampling=0)
     b64 = base64.b64encode(buf.getvalue()).decode("utf-8")
     base.close()
     rgba.close()
@@ -1448,6 +1451,7 @@ async def _locate_line_bbox(
     transcription: str,
     target_id: int,
     target_text_override: str = "",
+    deadline: Optional[float] = None,
 ) -> Optional[List[int]]:
     target_text = (target_text_override or _get_transcription_line(transcription, target_id)).strip()
     if not target_text or not ruler_b64:
@@ -1470,7 +1474,9 @@ async def _locate_line_bbox(
         max_tokens=512,
         json_mode=True,
         thinking_level="LOW",
+        fast_cascade=True,
         stage_label=f"Gemini Locate [{target_id}]",
+        deadline=deadline,
     )
     bbox = _parse_located_bbox(raw)
     print(f"--> Ruler-located Line [{target_id}]: {bbox}")
@@ -1514,7 +1520,7 @@ def _crop_bbox_images(orig_img: Image.Image, bbox: List[int]) -> List[str]:
                 part.close()
             part = scaled
         buf = io.BytesIO()
-        part.save(buf, format="JPEG", quality=92, subsampling=0)
+        part.save(buf, format="JPEG", quality=90, subsampling=0)
         out.append(base64.b64encode(buf.getvalue()).decode("utf-8"))
         if part is not crop:
             part.close()
@@ -1563,12 +1569,6 @@ def _estimate_complexity(transcription: str) -> str:
     if line_count >= 7 or hard_ops >= 6 or len(transcription) >= 450:
         return "complex"
     return "medium"
-
-
-def _needs_logic_recheck(transcription: str, verification_out: str) -> bool:
-    if not _all_step_lines_matched(transcription, verification_out):
-        return True
-    return bool(_RE_LOGIC_RISK.search(transcription))
 
 
 def _build_notation_context(transcription: str, bad_id: int) -> str:
@@ -1722,6 +1722,7 @@ async def _run_stage15(
     client: httpx.AsyncClient,
     transcription: str,
     extra_instruction: str = "",
+    deadline: Optional[float] = None,
 ) -> str:
     """Run SymPy verifier with 1 automatic self-healing retry if the Python snippet errors."""
     note = f"\n\n{extra_instruction}" if extra_instruction else ""
@@ -1729,9 +1730,10 @@ async def _run_stage15(
         client,
         VERIFY_PROMPT,
         f"Verify every computational/mathematical step line of this student's work:{note}\n\n{transcription}",
-        max_tokens=4096,
-        thinking_level="MEDIUM",
+        max_tokens=2048,
+        thinking_level="LOW",
         stage_label="Gemini Stage 1.5",
+        deadline=deadline,
     )
     if not s15_raw:
         return ""
@@ -1743,9 +1745,10 @@ async def _run_stage15(
         client,
         VERIFY_PROMPT,
         f"Your previous verification script failed with `{err}`.\nFix it (executable code only, NO comments, exact [k] keys, use verify_values with pure numbers for numeric Physics/Chemistry, and derive dependent parameters if using verify_equations):\n\n{transcription}",
-        max_tokens=4096,
-        thinking_level="MEDIUM",
+        max_tokens=2048,
+        thinking_level="LOW",
         stage_label="Gemini Stage 1.5 repair",
+        deadline=deadline,
     )
     if not repair_raw:
         return ""
@@ -1759,6 +1762,7 @@ async def _zoom_verify_single_line(
     bbox: Optional[List[int]],
     transcription: str,
     target_id: int,
+    deadline: Optional[float] = None,
 ) -> Tuple[str, bool]:
     if orig_img is None or not bbox:
         return transcription, False
@@ -1785,9 +1789,10 @@ async def _zoom_verify_single_line(
         ZOOM_LINE_PROMPT,
         zoom_user_msg,
         images=crop_b64_list,
-        max_tokens=2048,
-        thinking_level="MEDIUM",
+        max_tokens=1024,
+        thinking_level="LOW",
         stage_label="Gemini Zoom",
+        deadline=deadline,
     )
     if not zoomed_line:
         return transcription, False
@@ -1808,6 +1813,7 @@ async def _run_visual_recheck(
     b64_image: str,
     transcription: str,
     verification_out: str,
+    deadline: Optional[float] = None,
 ) -> Optional[dict]:
     ver_note = f"\n\nSymPy verification log:\n{verification_out}" if verification_out else ""
     raw = await _llm_chat(
@@ -1815,10 +1821,11 @@ async def _run_visual_recheck(
         VISUAL_RECHECK_PROMPT,
         f"First pass found NO errors. Audit image vs transcription:\n\n{transcription}{ver_note}\n\nOutput ONLY JSON.",
         images=[b64_image],
-        max_tokens=2048,
+        max_tokens=1024,
         json_mode=True,
-        thinking_level="MEDIUM",
+        thinking_level="LOW",
         stage_label="Gemini Recheck R2a",
+        deadline=deadline,
     )
     parsed = _try_parse_json_with_key(raw, "confirmed_clean")
     print("--> Recheck R2a result:", parsed)
@@ -1829,16 +1836,18 @@ async def _run_logic_recheck(
     client: httpx.AsyncClient,
     transcription: str,
     verification_out: str,
+    deadline: Optional[float] = None,
 ) -> Optional[dict]:
     ver_note = f"\n\nSymPy verification log:\n{verification_out}" if verification_out else ""
     raw = await _llm_chat(
         client,
         LOGIC_RECHECK_PROMPT,
         f"First pass found NO errors. Check every step for domain, root, sign, unit, or logic flaws:\n\n{transcription}{ver_note}\n\nOutput ONLY JSON.",
-        max_tokens=4096,
+        max_tokens=2048,
         json_mode=True,
-        thinking_level="HIGH",
+        thinking_level="LOW",
         stage_label="Gemini Recheck R2b",
+        deadline=deadline,
     )
     parsed = _try_parse_json_with_key(raw, "confirmed_clean")
     print("--> Recheck R2b result:", parsed)
@@ -1947,6 +1956,8 @@ async def _run_stage2(
     confirmed_error_id: Optional[int] = None,
     recheck_reason: str = "",
     language: str = "en-GB",
+    raise_on_error: bool = True,
+    deadline: Optional[float] = None,
 ) -> str:
     work_text = _truncate_transcription_at(transcription, confirmed_error_id) if confirmed_error_id is not None else transcription
     effective_ver = _filter_verification_for_error(verification_out, confirmed_error_id) if confirmed_error_id is not None else verification_out
@@ -1966,7 +1977,6 @@ async def _run_stage2(
             "Write a crisp 1-2 sentence hidden_explanation comparing that line to the previous valid line, "
             "design 2 short COMPUTABLE practice problems (NEVER 'prove'/'show that'), verify both answers in 'practice_scratchpad', and output ONLY valid JSON."
         )
-        think_lvl = "MEDIUM"
     else:
         grade_msg = (
             f"Literal line-by-line transcription of the student's work:\n\n{work_text}{verify_block}{lang_note}\n\n"
@@ -1974,39 +1984,41 @@ async def _run_stage2(
             "(NEVER pick the given problem statement [1], and NEVER flag standard textbook approximations like pi=3.14 or g=9.8/10). "
             "If an error exists, generate 2 short COMPUTABLE practice problems (NEVER 'prove'/'show that'). Output ONLY the final JSON."
         )
-        think_lvl = "HIGH"
 
     content = await _llm_chat(
         client,
         SYSTEM_PROMPT,
         grade_msg,
-        max_tokens=4096,
+        max_tokens=3072,
         json_mode=True,
-        thinking_level=think_lvl,
+        thinking_level="LOW",
         stage_label="Gemini Stage 2",
-        raise_on_error=True,
+        raise_on_error=raise_on_error,
+        deadline=deadline,
     )
     parsed = _try_parse_llm_json(content)
     needs_retry = parsed is None or (
         (confirmed_error_id is not None or bool(parsed.get("has_error"))) and not _has_valid_practice_pair(parsed)
     )
-    if needs_retry:
+    if needs_retry and raise_on_error:
         print("--> Stage 2 JSON incomplete or unsolvable drill; retrying once...")
         content = await _llm_chat(
             client,
             SYSTEM_PROMPT,
             grade_msg
             + "\nCRITICAL RETRY: Ensure strictly valid JSON with 2 short, COMPUTABLE practice_problems (NO 'prove' or 'show that' prompts) and concrete non-empty plain-ASCII expected_answer.",
-            max_tokens=4096,
+            max_tokens=3072,
             json_mode=True,
-            thinking_level="HIGH",
+            thinking_level="LOW",
             stage_label="Gemini Stage 2 retry",
             raise_on_error=True,
+            deadline=deadline,
         )
 
-    if confirmed_error_id is not None:
+    if confirmed_error_id is not None and content:
         content = _enforce_confirmed_error(content, confirmed_error_id, transcription)
-    print("--> Gemini Stage 2 JSON:\n", content)
+    if content:
+        print("--> Gemini Stage 2 JSON:\n", content)
     return content
 
 
@@ -2030,15 +2042,23 @@ async def call_cloud_llm(
     language: str = "en-GB",
 ) -> Tuple[str, str, Optional[List[int]]]:
     client = _get_http_client()
-    ruler_b64_cache: Dict[str, str] = {}
+    deadline = time.monotonic() + REQUEST_SOFT_BUDGET_S
     located_boxes: Dict[int, Optional[List[int]]] = {}
 
+    # Build ruler overlay in a background thread during Stage 1 network wait (0 ms extra latency)
+    ruler_task: Optional[asyncio.Task] = (
+        asyncio.create_task(asyncio.to_thread(_make_ruler_overlay_b64, orig_img))
+        if orig_img is not None
+        else None
+    )
+
     async def _get_ruler_b64() -> str:
-        if orig_img is None:
+        if ruler_task is None:
             return ""
-        if "b64" not in ruler_b64_cache:
-            ruler_b64_cache["b64"] = await asyncio.to_thread(_make_ruler_overlay_b64, orig_img)
-        return ruler_b64_cache["b64"]
+        try:
+            return await ruler_task
+        except Exception:
+            return ""
 
     async def _locate_cached(line_id: int, text_override: str = "") -> Optional[List[int]]:
         if line_id in located_boxes and not text_override:
@@ -2046,182 +2066,256 @@ async def call_cloud_llm(
         rb64 = await _get_ruler_b64()
         if not rb64:
             return None
-        bbox = await _locate_line_bbox(client, rb64, transcription, line_id, text_override)
+        bbox = await _locate_line_bbox(
+            client, rb64, transcription, line_id, text_override, deadline=deadline
+        )
         located_boxes[line_id] = bbox
         return bbox
 
-    raw_s1 = await _llm_chat(
-        client,
-        STAGE1_TRANSCRIBE_PROMPT,
-        "Transcribe the complete problem statement as id=1 and every distinct mathematical, scientific, or code step top-to-bottom verbatim.",
-        images=[raw_b64_image],
-        max_tokens=4096,
-        json_mode=True,
-        thinking_level="HIGH",
-        stage_label="Gemini Stage 1",
-        raise_on_error=True,
-    )
-    transcription, lines = _parse_stage1_lines(raw_s1)
-    complexity = _estimate_complexity(transcription)
-    print(f"--> Stage 1 detected {len(lines)} logical lines (complexity={complexity}):\n", transcription)
+    try:
+        # STAGE 1: High-resolution Vision OCR
+        raw_s1 = await _llm_chat(
+            client,
+            STAGE1_TRANSCRIBE_PROMPT,
+            "Transcribe the complete problem statement as id=1 and every distinct mathematical, scientific, or code step top-to-bottom verbatim.",
+            images=[raw_b64_image],
+            max_tokens=3072,
+            json_mode=True,
+            thinking_level="LOW",
+            stage_label="Gemini Stage 1",
+            raise_on_error=True,
+            deadline=deadline,
+        )
+        transcription, lines = _parse_stage1_lines(raw_s1)
+        complexity = _estimate_complexity(transcription)
+        print(f"--> Stage 1 detected {len(lines)} logical lines (complexity={complexity}):\n", transcription)
 
-    verification_out = await _run_stage15(client, transcription)
-    if verification_out:
-        print("--> Stage 1.5 Python verification:\n", verification_out)
-    else:
-        print("--> Stage 1.5: Skipped (conceptual or non-executable)")
-
-    checked_zoom: Set[int] = set()
-    checked_line1_zoom = False
-    confirmed_bad_id: Optional[int] = None
-    while orig_img is not None and lines and verification_out and len(checked_zoom) < 3:
-        bad_id = _find_first_mismatch_line(verification_out)
-        if bad_id is None or bad_id in checked_zoom:
-            break
-        checked_zoom.add(bad_id)
-
-        bad_bbox = await _locate_cached(bad_id)
-        updated, changed = await _zoom_verify_single_line(client, orig_img, bad_bbox, transcription, bad_id)
-        if not changed:
-            if bad_id == 2 and not checked_line1_zoom:
-                checked_line1_zoom = True
-                bbox1 = await _locate_cached(1)
-                upd1, chg1 = await _zoom_verify_single_line(client, orig_img, bbox1, transcription, 1)
-                if chg1:
-                    ver1 = await _run_stage15(client, upd1)
-                    if ver1:
-                        transcription, verification_out = upd1, ver1
-                        print("--> Zoom fixed Line [1]; re-verified:\n", verification_out)
-                        checked_zoom.discard(bad_id)
-                        continue
-            print(f"--> Zoom confirmed Line [{bad_id}] error; early-exiting.")
-            confirmed_bad_id = bad_id
-            break
-
-        new_ver = await _run_stage15(client, updated)
-        if new_ver and _line_is_match(new_ver, bad_id):
-            transcription = updated
-            verification_out = _merge_verification_after_edit(verification_out, new_ver, bad_id)
-            print(f"--> Zoom fixed misread on Line [{bad_id}] -> MATCH!")
+        # STAGE 1.5: Dedicated SymPy verification on [1]..[N]
+        verification_out = await _run_stage15(client, transcription, deadline=deadline)
+        if verification_out:
+            print("--> Stage 1.5 Python verification:\n", verification_out)
         else:
-            if new_ver and (_find_first_mismatch_line(new_ver) or bad_id) >= bad_id:
+            print("--> Stage 1.5: Skipped (conceptual or non-executable)")
+
+        # STAGE 1.75: Ruler-locate + blind Zoom-Verify (speculatively overlapped with Stage 2)
+        checked_zoom: Set[int] = set()
+        checked_line1_zoom = False
+        confirmed_bad_id: Optional[int] = None
+        spec_stage2_content: Dict[int, str] = {}
+
+        while orig_img is not None and lines and verification_out and len(checked_zoom) < 3:
+            bad_id = _find_first_mismatch_line(verification_out)
+            if bad_id is None or bad_id in checked_zoom:
+                break
+            checked_zoom.add(bad_id)
+
+            bad_bbox = await _locate_cached(bad_id)
+
+            # Overlap Zoom-Verify AND Stage 2 concurrently to save an entire LLM round-trip
+            # when Zoom confirms the student's error (~90% of mismatches).
+            (updated, changed), spec_s2 = await asyncio.gather(
+                _zoom_verify_single_line(
+                    client, orig_img, bad_bbox, transcription, bad_id, deadline=deadline
+                ),
+                _run_stage2(
+                    client,
+                    transcription,
+                    verification_out,
+                    confirmed_error_id=bad_id,
+                    language=language,
+                    raise_on_error=False,
+                    deadline=deadline,
+                ),
+            )
+            if spec_s2:
+                spec_parsed = _try_parse_llm_json(spec_s2)
+                if spec_parsed is not None and _has_valid_practice_pair(spec_parsed):
+                    spec_stage2_content[bad_id] = spec_s2
+
+            if not changed:
+                if bad_id == 2 and not checked_line1_zoom:
+                    checked_line1_zoom = True
+                    bbox1 = await _locate_cached(1)
+                    upd1, chg1 = await _zoom_verify_single_line(
+                        client, orig_img, bbox1, transcription, 1, deadline=deadline
+                    )
+                    if chg1:
+                        spec_stage2_content.pop(bad_id, None)
+                        ver1 = await _run_stage15(client, upd1, deadline=deadline)
+                        if ver1:
+                            transcription, verification_out = upd1, ver1
+                            print("--> Zoom fixed Line [1]; re-verified:\n", verification_out)
+                            checked_zoom.discard(bad_id)
+                            continue
+                print(f"--> Zoom confirmed Line [{bad_id}] error; early-exiting.")
+                confirmed_bad_id = bad_id
+                break
+
+            # Zoom changed the transcription -> discard stale speculative Stage 2 and re-verify
+            spec_stage2_content.pop(bad_id, None)
+            new_ver = await _run_stage15(client, updated, deadline=deadline)
+            if new_ver and _line_is_match(new_ver, bad_id):
                 transcription = updated
                 verification_out = _merge_verification_after_edit(verification_out, new_ver, bad_id)
-            confirmed_bad_id = bad_id
-            print(f"--> Confirmed error on Line [{confirmed_bad_id}]; early-exiting.")
-            break
+                print(f"--> Zoom fixed misread on Line [{bad_id}] -> MATCH!")
+            else:
+                if new_ver and (_find_first_mismatch_line(new_ver) or bad_id) >= bad_id:
+                    transcription = updated
+                    verification_out = _merge_verification_after_edit(verification_out, new_ver, bad_id)
+                confirmed_bad_id = bad_id
+                print(f"--> Confirmed error on Line [{confirmed_bad_id}]; early-exiting.")
+                break
 
-    if confirmed_bad_id is None:
-        remaining_bad = _find_first_mismatch_line(verification_out)
-        if remaining_bad is not None and (remaining_bad in checked_zoom or orig_img is None or not lines):
-            confirmed_bad_id = remaining_bad
+        if confirmed_bad_id is None:
+            remaining_bad = _find_first_mismatch_line(verification_out)
+            if remaining_bad is not None and (remaining_bad in checked_zoom or orig_img is None or not lines):
+                confirmed_bad_id = remaining_bad
 
-    async def _finish_confirmed_error(err_id: int, reason: str = "") -> Tuple[str, str, Optional[List[int]]]:
-        if err_id in located_boxes and located_boxes[err_id] is not None:
-            content = await _run_stage2(
-                client, transcription, verification_out, confirmed_error_id=err_id, recheck_reason=reason, language=language
-            )
-            final_bbox = located_boxes[err_id]
-        else:
-            content, final_bbox = await asyncio.gather(
-                _run_stage2(
-                    client, transcription, verification_out, confirmed_error_id=err_id, recheck_reason=reason, language=language
-                ),
-                _locate_cached(err_id),
-            )
-        return content, (_filter_verification_for_error(verification_out, err_id) or verification_out), final_bbox
+        async def _finish_confirmed_error(err_id: int, reason: str = "") -> Tuple[str, str, Optional[List[int]]]:
+            cached_s2 = spec_stage2_content.get(err_id) if not reason else None
+            if cached_s2:
+                final_bbox = (
+                    located_boxes[err_id]
+                    if err_id in located_boxes and located_boxes[err_id] is not None
+                    else await _locate_cached(err_id)
+                )
+                return cached_s2, (_filter_verification_for_error(verification_out, err_id) or verification_out), final_bbox
 
-    # EARLY EXIT: Error proven by SymPy + ruler-guided blind Zoom-Verify
-    if confirmed_bad_id is not None:
-        return await _finish_confirmed_error(confirmed_bad_id)
+            if err_id in located_boxes and located_boxes[err_id] is not None:
+                content = await _run_stage2(
+                    client,
+                    transcription,
+                    verification_out,
+                    confirmed_error_id=err_id,
+                    recheck_reason=reason,
+                    language=language,
+                    deadline=deadline,
+                )
+                final_bbox = located_boxes[err_id]
+            else:
+                content, final_bbox = await asyncio.gather(
+                    _run_stage2(
+                        client,
+                        transcription,
+                        verification_out,
+                        confirmed_error_id=err_id,
+                        recheck_reason=reason,
+                        language=language,
+                        deadline=deadline,
+                    ),
+                    _locate_cached(err_id),
+                )
+            return content, (_filter_verification_for_error(verification_out, err_id) or verification_out), final_bbox
 
-    if verification_out and not _all_step_lines_matched(transcription, verification_out):
-        missing_ids = _missing_step_lines(transcription, verification_out)
-        if missing_ids:
-            r1_ver = await _run_stage15(
-                client,
-                transcription,
-                extra_instruction=f"Cover ALL computational step lines including {missing_ids} and the final answer.",
-            )
-            if r1_ver:
-                verification_out = r1_ver
-                r1_bad = _find_first_mismatch_line(verification_out)
-                if r1_bad is not None:
-                    r1_bbox = await _locate_cached(r1_bad)
-                    updated, changed = await _zoom_verify_single_line(client, orig_img, r1_bbox, transcription, r1_bad)
-                    if changed:
-                        r1_re = await _run_stage15(client, updated)
+        # EARLY EXIT: Error proven by SymPy + ruler-guided blind Zoom-Verify
+        if confirmed_bad_id is not None:
+            return await _finish_confirmed_error(confirmed_bad_id)
+
+        # RECHECK R1: Cover any missing/skipped step lines before declaring clean
+        if verification_out and not _all_step_lines_matched(transcription, verification_out):
+            missing_ids = _missing_step_lines(transcription, verification_out)
+            if missing_ids:
+                r1_ver = await _run_stage15(
+                    client,
+                    transcription,
+                    extra_instruction=f"Cover ALL computational step lines including {missing_ids} and the final answer.",
+                    deadline=deadline,
+                )
+                if r1_ver:
+                    verification_out = r1_ver
+                    r1_bad = _find_first_mismatch_line(verification_out)
+                    if r1_bad is not None:
+                        r1_bbox = await _locate_cached(r1_bad)
+                        (updated, changed), spec_r1 = await asyncio.gather(
+                            _zoom_verify_single_line(
+                                client, orig_img, r1_bbox, transcription, r1_bad, deadline=deadline
+                            ),
+                            _run_stage2(
+                                client,
+                                transcription,
+                                verification_out,
+                                confirmed_error_id=r1_bad,
+                                language=language,
+                                raise_on_error=False,
+                                deadline=deadline,
+                            ),
+                        )
+                        if not changed:
+                            if spec_r1:
+                                sp_r1 = _try_parse_llm_json(spec_r1)
+                                if sp_r1 is not None and _has_valid_practice_pair(sp_r1):
+                                    spec_stage2_content[r1_bad] = spec_r1
+                            return await _finish_confirmed_error(r1_bad)
+                        r1_re = await _run_stage15(client, updated, deadline=deadline)
                         if r1_re:
                             transcription, verification_out = updated, r1_re
-                    final_bad = _find_first_mismatch_line(verification_out)
-                    if final_bad is not None:
-                        return await _finish_confirmed_error(final_bad)
+                        final_bad = _find_first_mismatch_line(verification_out)
+                        if final_bad is not None:
+                            return await _finish_confirmed_error(final_bad)
 
-    # PARALLEL ZERO-ERROR RECHECK (R2a Visual + R2b Adversarial Logic concurrently)
-    async def _confirm_zero_error(default_subject: str = "General", default_topic: str = "General") -> Tuple[str, str, Optional[List[int]]]:
-        nonlocal transcription, verification_out
-        run_r2b = _needs_logic_recheck(transcription, verification_out)
-        if run_r2b:
+        # MANDATORY PARALLEL ZERO-ERROR RECHECK (Always run BOTH R2a Visual + R2b Adversarial Logic concurrently)
+        async def _confirm_zero_error(default_subject: str = "General", default_topic: str = "General") -> Tuple[str, str, Optional[List[int]]]:
+            nonlocal transcription, verification_out
             r2a, r2b = await asyncio.gather(
-                _run_visual_recheck(client, raw_b64_image, transcription, verification_out),
-                _run_logic_recheck(client, transcription, verification_out),
+                _run_visual_recheck(client, raw_b64_image, transcription, verification_out, deadline=deadline),
+                _run_logic_recheck(client, transcription, verification_out, deadline=deadline),
             )
-        else:
-            r2a = await _run_visual_recheck(client, raw_b64_image, transcription, verification_out)
-            r2b = None
 
-        subj = (r2a or {}).get("subject") or (r2b or {}).get("subject") or default_subject
-        top = (r2a or {}).get("topic") or (r2b or {}).get("topic") or default_topic
+            subj = (r2a or {}).get("subject") or (r2b or {}).get("subject") or default_subject
+            top = (r2a or {}).get("topic") or (r2b or {}).get("topic") or default_topic
 
-        if r2a and not r2a.get("confirmed_clean", True):
-            ocr_id = r2a.get("ocr_autocorrected_line_id")
-            logic_id = r2a.get("logical_error_line_id")
-            reason = str(r2a.get("reason") or "")
-            if isinstance(ocr_id, int) and ocr_id >= 2:
-                ocr_bbox = await _locate_cached(ocr_id)
-                updated, changed = await _zoom_verify_single_line(client, orig_img, ocr_bbox, transcription, ocr_id)
-                if changed:
-                    transcription = updated
-                    new_ver = await _run_stage15(client, transcription)
-                    if new_ver:
-                        verification_out = new_ver
-                        new_bad = _find_first_mismatch_line(verification_out)
-                        if new_bad is not None:
-                            return await _finish_confirmed_error(new_bad, reason=reason)
-            if isinstance(logic_id, int) and logic_id >= 2:
-                return await _finish_confirmed_error(logic_id, reason=reason)
+            if r2a and not r2a.get("confirmed_clean", True):
+                ocr_id = r2a.get("ocr_autocorrected_line_id")
+                logic_id = r2a.get("logical_error_line_id")
+                reason = str(r2a.get("reason") or "")
+                if isinstance(ocr_id, int) and ocr_id >= 2:
+                    ocr_bbox = await _locate_cached(ocr_id)
+                    updated, changed = await _zoom_verify_single_line(
+                        client, orig_img, ocr_bbox, transcription, ocr_id, deadline=deadline
+                    )
+                    if changed:
+                        transcription = updated
+                        new_ver = await _run_stage15(client, transcription, deadline=deadline)
+                        if new_ver:
+                            verification_out = new_ver
+                            new_bad = _find_first_mismatch_line(verification_out)
+                            if new_bad is not None:
+                                return await _finish_confirmed_error(new_bad, reason=reason)
+                if isinstance(logic_id, int) and logic_id >= 2:
+                    return await _finish_confirmed_error(logic_id, reason=reason)
 
-        if r2b and not r2b.get("confirmed_clean", True):
-            err_id = r2b.get("error_line_id")
-            reason = str(r2b.get("reason") or "")
-            if isinstance(err_id, int) and err_id >= 2:
-                return await _finish_confirmed_error(err_id, reason=reason)
+            if r2b and not r2b.get("confirmed_clean", True):
+                err_id = r2b.get("error_line_id")
+                reason = str(r2b.get("reason") or "")
+                if isinstance(err_id, int) and err_id >= 2:
+                    return await _finish_confirmed_error(err_id, reason=reason)
 
-        audit_tag = (
-            "Recheck Audit: CONFIRMED CLEAN (visual + symbolic + logical audit passed)"
-            if run_r2b
-            else "Recheck Audit: CONFIRMED CLEAN (visual + full symbolic verification passed)"
+            audit_tag = "Recheck Audit: CONFIRMED CLEAN (visual + symbolic + logical audit passed)"
+            return _make_clean_json(subj, top), (f"{verification_out}\n{audit_tag}".strip() if verification_out else audit_tag), None
+
+        if _all_step_lines_matched(transcription, verification_out):
+            return await _confirm_zero_error()
+
+        content = await _run_stage2(
+            client, transcription, verification_out, language=language, deadline=deadline
         )
-        return _make_clean_json(subj, top), (f"{verification_out}\n{audit_tag}".strip() if verification_out else audit_tag), None
+        parsed = _try_parse_llm_json(content)
+        if parsed and parsed.get("has_error"):
+            raw_ids = parsed.get("error_line_ids") or []
+            id_list = raw_ids if isinstance(raw_ids, list) else [raw_ids]
+            int_ids = [int(n) for item in id_list for n in re.findall(r"\d+", str(item)) if int(n) >= 2]
+            target_id = int_ids[0] if int_ids else (lines[-1]["id"] if lines else 2)
+            target_txt = str(parsed.get("error_line_transcription") or "")
+            final_bbox = await _locate_cached(target_id, text_override=target_txt)
+            return content, verification_out, final_bbox
 
-    if _all_step_lines_matched(transcription, verification_out):
-        return await _confirm_zero_error()
-
-    content = await _run_stage2(client, transcription, verification_out, language=language)
-    parsed = _try_parse_llm_json(content)
-    if parsed and parsed.get("has_error"):
-        raw_ids = parsed.get("error_line_ids") or []
-        id_list = raw_ids if isinstance(raw_ids, list) else [raw_ids]
-        int_ids = [int(n) for item in id_list for n in re.findall(r"\d+", str(item)) if int(n) >= 2]
-        target_id = int_ids[0] if int_ids else (lines[-1]["id"] if lines else 2)
-        target_txt = str(parsed.get("error_line_transcription") or "")
-        final_bbox = await _locate_cached(target_id, text_override=target_txt)
-        return content, verification_out, final_bbox
-
-    return await _confirm_zero_error(
-        default_subject=(parsed or {}).get("subject") or "General",
-        default_topic=(parsed or {}).get("topic") or "General",
-    )
+        return await _confirm_zero_error(
+            default_subject=(parsed or {}).get("subject") or "General",
+            default_topic=(parsed or {}).get("topic") or "General",
+        )
+    finally:
+        if ruler_task is not None and not ruler_task.done():
+            ruler_task.cancel()
 
 
 def normalize_text(val: str) -> str:
@@ -2480,7 +2574,7 @@ def _prepare_upload(raw_bytes: bytes, session_id: str, orig_filename: str = "", 
     img = _decode_image_bytes(raw_bytes, orig_filename)
     filename = f"{session_id}.jpg"
     img_path = UPLOAD_DIR / filename
-    img.save(img_path, format="JPEG", quality=88, optimize=True)
+    img.save(img_path, format="JPEG", quality=86, optimize=True)
     _prune_old_uploads()
     if not encode_ai:
         img.close()
@@ -2493,7 +2587,7 @@ def _prepare_upload(raw_bytes: bytes, session_id: str, orig_filename: str = "", 
     ai_img.close()
     try:
         ai_buf = io.BytesIO()
-        enhanced.save(ai_buf, format="JPEG", quality=90, subsampling=0)
+        enhanced.save(ai_buf, format="JPEG", quality=88, subsampling=0)
         b64 = base64.b64encode(ai_buf.getvalue()).decode("utf-8")
     finally:
         enhanced.close()
@@ -2534,6 +2628,7 @@ def health_check():
         "provider": "google-gemini",
         "vision_cascade": GEMINI_VISION_CASCADE,
         "text_cascade": GEMINI_TEXT_CASCADE,
+        "fast_cascade": GEMINI_FAST_CASCADE,
         "api_key_configured": bool(
             GEMINI_API_KEY
             or os.getenv("GEMINI_API_KEY", "").strip()
@@ -2556,11 +2651,11 @@ def get_sample_sheet():
 @app.post("/api/check")
 async def check_work(file: UploadFile = File(...), language: str = Form("en-GB")):
     try:
-        await asyncio.wait_for(_CHECK_LOCK.acquire(), timeout=20.0)
+        await asyncio.wait_for(_CHECK_LOCK.acquire(), timeout=15.0)
     except asyncio.TimeoutError:
         raise HTTPException(
             status_code=503,
-            detail="Another sheet is currently being checked. Please try again in a few seconds.",
+            detail="Server is busy checking other sheets. Please try again in a few seconds.",
         )
 
     session_id = str(uuid.uuid4())
@@ -2581,7 +2676,7 @@ async def check_work(file: UploadFile = File(...), language: str = Form("en-GB")
             del raw_bytes
             raw_text, verification_out, error_bbox = await asyncio.wait_for(
                 call_cloud_llm(b64, orig_img=img, language=language),
-                timeout=150.0,
+                timeout=REQUEST_HARD_TIMEOUT_S,
             )
             if _try_parse_llm_json(raw_text) is not None:
                 _cache_put(cache_key, (error_bbox, raw_text, verification_out))
@@ -2751,8 +2846,9 @@ async def practice_skill(req: PracticeSkillRequest):
     )
     raw_content = await _llm_chat(
         _get_http_client(), DRILL_PROMPT, user_prompt,
-        max_tokens=4096, json_mode=True, thinking_level="MEDIUM",
+        max_tokens=2048, json_mode=True, thinking_level="LOW",
         stage_label="Gemini drill generation", raise_on_error=True,
+        deadline=time.monotonic() + 20.0,
     )
     parsed = _try_parse_json_with_key(raw_content, "practice_problems")
     problems = _sanitize_practice_problems(
