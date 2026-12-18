@@ -93,7 +93,7 @@ ALLOWED_ORIGINS = [
 # Memory & image guardrails tuned for Render Free (512 MB RAM, 0.1 vCPU)
 MAX_UPLOAD_BYTES = 10 * 1024 * 1024
 MAX_FULL_IMAGE_DIM = 1600
-PIPELINE_VERSION = "v6-fast-dualvlm"
+PIPELINE_VERSION = "v7-recheck-fix-seam"
 MAX_AI_IMAGE_DIM = 1024
 MAX_ZOOM_CROP_WIDTH = 860
 MAX_CACHE_ENTRIES = 6
@@ -278,8 +278,11 @@ CORE GRADING RULES (ZERO FALSE POSITIVES):
      * Priority 2 (Missing Key Theoretical Point / Mandatory Condition): If every written statement is true, check if the answer omits a MANDATORY scientific condition or essential conceptual point required for correctness (e.g. Ohm's law omitting "at constant temperature", Boyle's law omitting "at constant temperature", Lenz's law omitting "opposes the cause producing it", Le Chatelier omitting "shifts to counteract the stress", or missing a critical stage/product in a biological or chemical mechanism). If a key conceptual point is missing, set has_error=true, flag the final answer/conclusion line where the explanation falls short, and clearly explain the missing theoretical point in hidden_explanation.
      * If the scientific theory is accurate and covers all essential conceptual points (regardless of spelling errors), set has_error=false.
 2C. HANDWRITTEN CODE (JAVA / C++ / PYTHON):
-   - STRICTLY IGNORE isolated single-character handwriting/punctuation nitpicks (a lone missing `}` before `else`, a missing `.` in `import java.util.*`, or a missing `;`) when block intent is clear.
-   - ALWAYS prioritize genuine logical, control-flow, or runtime bugs: e.g. an unbraced multi-statement `if`/`else` block where subsequent statements execute unconditionally (like `else ele = ST[pt]; pt--; println(...)` running `pt--` even on underflow), wrong stack/queue overflow or underflow conditions, wrong pointer update order, or off-by-one loop bounds (`<` vs `<=`).
+   - ONLY ignore a lone missing closing `}` when the opening `{` IS clearly present (stylized handwriting/OCR slip), OR a stray missing `.` in `import java.util.*` or missing `;`.
+   - NEVER excuse a COMPLETELY UNBRACED multi-statement `if` or `else` block (neither `{` nor `}` written) in Java/C/C++! In Java/C/C++, an unbraced `if` or `else` controls ONLY the single immediately following statement:
+     * Example: `if (pt >= 5) println("Stack overflow"); return; else ...` is a REAL fatal control-flow/syntax error because `return;` falls outside the `if` (detaching `else` / returning unconditionally).
+     * Example: `else ele = ST[pt]; pt--; println(...);` is a REAL runtime bug because `pt--` and `println` fall outside the `else` and execute unconditionally even on underflow.
+   - Always flag such unbraced multi-statement control-flow bugs, wrong overflow/underflow bounds, wrong pointer update order, or off-by-one loop bounds (`<` vs `<=`).
 3. NO-ERROR CASE:
    - Set has_error=false ONLY if EVERY step line up to and including the final answer is valid.
    - When has_error=false, set error_line_transcription=null, error_line_ids=[], error_tag=null, error_display_name=null, hidden_explanation=null, practice_scratchpad="", practice_problems=[].
@@ -1363,17 +1366,45 @@ def _enhance_handwriting_for_ai(img: Image.Image) -> Image.Image:
     return out
 
 
+def _find_whitespace_seam_y(gray_small: Image.Image, target_frac: float, window_frac: float = 0.05) -> float:
+    """Scan grayscale row brightness in [target - window, target + window] and snap the crop
+    boundary onto the brightest empty whitespace row between handwritten lines (~3ms)."""
+    sw, sh = gray_small.size
+    y_lo = max(1, round((target_frac - window_frac) * sh))
+    y_hi = min(sh - 2, round((target_frac + window_frac) * sh))
+    if y_hi <= y_lo:
+        return target_frac
+    px = gray_small.tobytes()
+    best_y, best_score = round(target_frac * sh), -1.0
+    # Ignore leftmost/rightmost 8% margins when measuring row ink density
+    x_lo, x_hi = max(0, round(sw * 0.08)), min(sw, round(sw * 0.92))
+    span = max(1, x_hi - x_lo)
+    for y in range(y_lo, y_hi + 1):
+        row = px[y * sw + x_lo : y * sw + x_hi]
+        # Average brightness of row (255 = pure empty paper gap, lower = handwritten ink)
+        score = sum(row) / span
+        if score > best_score:
+            best_score, best_y = score, y
+    return best_y / sh
+
+
 def _make_zoomed_page_strips(orig_img: Optional[Image.Image], max_strip_w: int = 960) -> List[str]:
-    """Split a portrait/tall page into 2 overlapping high-resolution zoomed halves (Top 0-58%,
-    Bottom 42-100%) so Stage 1 gets ~2x zoom on every line with only 2 images total (50% fewer
-    vision tokens than overview + 3 strips, cutting Stage 1 latency in half)."""
+    """Split a portrait/tall page into 2 overlapping high-resolution zoomed halves (~0-58% and
+    ~42-100%), snapping each interior cut onto the brightest whitespace gap between handwritten
+    lines so no ink strokes are ever sliced in half."""
     if orig_img is None:
         return []
     w, h = orig_img.size
     if (h / max(1, w)) < 0.85:
         return []
+    gray_small = orig_img.convert("L").resize((min(160, w), min(240, h)), Image.Resampling.BILINEAR)
+    top_end_frac = _find_whitespace_seam_y(gray_small, 0.58, window_frac=0.05)
+    bot_start_frac = _find_whitespace_seam_y(gray_small, 0.42, window_frac=0.05)
+    gray_small.close()
+    if bot_start_frac >= top_end_frac - 0.06:
+        bot_start_frac, top_end_frac = 0.42, 0.58
     strips: List[str] = []
-    for y1_frac, y2_frac in ((0.0, 0.58), (0.42, 1.0)):
+    for y1_frac, y2_frac in ((0.0, top_end_frac), (bot_start_frac, 1.0)):
         crop = orig_img.crop((0, round(y1_frac * h), w, round(y2_frac * h)))
         if crop.width > max_strip_w:
             crop = crop.resize(
@@ -1537,6 +1568,26 @@ def _crop_bbox_images(orig_img: Image.Image, bbox: List[int]) -> List[str]:
         part.close()
     crop.close()
     return out
+
+
+def _first_line_id(val) -> Optional[int]:
+    """Coerce an LLM line ID field (int, list of ints like [12, 13, 14], or string like '[12]')
+    into the first valid step line integer >= 2 so Recheck R2a/R2b findings are never dropped."""
+    if val is None or isinstance(val, bool):
+        return None
+    if isinstance(val, int):
+        return val if val >= 2 else None
+    items = val if isinstance(val, (list, tuple)) else [val]
+    for item in items:
+        if isinstance(item, int) and not isinstance(item, bool):
+            if item >= 2:
+                return item
+        else:
+            for m in re.findall(r"\d+", str(item)):
+                n = int(m)
+                if n >= 2:
+                    return n
+    return None
 
 
 def _get_transcription_line(transcription: str, line_id: int) -> str:
@@ -2564,10 +2615,10 @@ async def call_cloud_llm(
         top = (r2a or {}).get("topic") or (r2b or {}).get("topic") or default_topic
 
         if r2a and not r2a.get("confirmed_clean", True):
-            ocr_id = r2a.get("ocr_autocorrected_line_id")
-            logic_id = r2a.get("logical_error_line_id")
+            ocr_id = _first_line_id(r2a.get("ocr_autocorrected_line_id"))
+            logic_id = _first_line_id(r2a.get("logical_error_line_id"))
             reason = str(r2a.get("reason") or "")
-            if isinstance(ocr_id, int) and ocr_id >= 2:
+            if ocr_id is not None:
                 ocr_bbox = await _locate_cached(ocr_id)
                 updated, changed = await _zoom_verify_single_line(client, orig_img, ocr_bbox, transcription, ocr_id, handwriting_profile=hw_profile)
                 if changed:
@@ -2578,13 +2629,13 @@ async def call_cloud_llm(
                         new_bad = _find_first_mismatch_line(verification_out)
                         if new_bad is not None:
                             return await _finish_confirmed_error(new_bad, reason=reason)
-            if isinstance(logic_id, int) and logic_id >= 2:
+            if logic_id is not None:
                 return await _finish_confirmed_error(logic_id, reason=reason)
 
         if r2b and not r2b.get("confirmed_clean", True):
-            err_id = r2b.get("error_line_id")
+            err_id = _first_line_id(r2b.get("error_line_id"))
             reason = str(r2b.get("reason") or "")
-            if isinstance(err_id, int) and err_id >= 2:
+            if err_id is not None:
                 return await _finish_confirmed_error(err_id, reason=reason)
 
         audit_tag = (
