@@ -175,7 +175,8 @@ _RE_MATH_SIGNAL = re.compile(
 )
 _RE_PROSE_ARC_FUNC = re.compile(r"\b(?:arc|a)(sin|cos|tan|cot|sec|csc)\b", re.IGNORECASE)
 _RE_UNSOLVABLE_DRILL = re.compile(
-    r"\b(?:prove|show\s+that|verify\s+that|demonstrate\s+that|explain\s+why|describe\s+how)\b",
+    r"\b(?:prove|show\s+that|verify\s+that|demonstrate\s+that|explain\s+why|describe\s+how|"
+    r"where\s+must|what\s+is\s+missing|what\s+should\s+be\s+placed)\b",
     re.IGNORECASE,
 )
 _RE_NON_ANSWER = re.compile(r"^(?:proved|proven|qed|q\.e\.d\.|shown|verified|true|n/a|none)$", re.IGNORECASE)
@@ -262,6 +263,7 @@ CORE GRADING RULES (ZERO FALSE POSITIVES):
    - Never flag an isolated visually ambiguous glyph swap if surrounding lines use the original symbol consistently.
    - Never penalize valid alternative methods, skipped trivial arithmetic steps, equivalent algebraic/trig forms, or omitted "+ C" in intermediate steps if the final step is valid.
    - Never flag prose-only transition sentences unless they state a false claim.
+   - For handwritten code (Java/C++/Python): NEVER nitpick faint or stylized handwritten braces/semicolons/imports when the student's intent is clear—focus on genuine logical, control-flow, or runtime bugs (e.g. an unbraced multi-statement else/if block where later statements run unconditionally, wrong overflow/underflow bounds, or off-by-one loop conditions like `<` vs `<=`).
 3. NO-ERROR CASE:
    - Set has_error=false ONLY if EVERY step line up to and including the final answer is valid.
    - When has_error=false, set error_line_transcription=null, error_line_ids=[], error_tag=null, error_display_name=null, hidden_explanation=null, practice_scratchpad="", practice_problems=[].
@@ -276,7 +278,7 @@ CORE GRADING RULES (ZERO FALSE POSITIVES):
      * Example (Algebra/Factoring slip inside a long integral): If the error is dropping a factor when pulling a fraction out of a square root or simplifying $3 \\cdot \\frac{1}{2} \\cdot (\\frac{1}{3})^2$, ask them to simplify a fresh radical scaling or coefficient product (e.g. "Simplify $4 \\cdot \\frac{1}{2} \\cdot (\\frac{1}{4})^2$ as a fraction." or "Find $k$ if $5\\sqrt{x^2 - \\frac{1}{25}} = k\\sqrt{25x^2 - 1}$."), NOT to solve another full integral!
      * Example (Sign/Exponent/Power-of-10 slip in Physics or Chemistry): Ask ONLY for the isolated power-of-10 product, unit conversion, or sign step (e.g. "Compute $(2 \\times 10^{-2}) \\times (3 \\times 10^{-3})$."), NOT another multi-step word problem.
      * Example (Inverse-function or inner-derivative slip): Ask ONLY for that single inverse evaluation or inner derivative step, NOT the whole multi-line derivation.
-     * Example (Off-by-one loop/operator bug in CS): Ask ONLY for the output/count of a tiny 1-line snippet hitting that exact boundary rule.
+     * Example (CS logic/control-flow/loop bug): Give a tiny 2-3 line code snippet with concrete numbers and ask ONLY for its exact numeric output, final variable value, iteration count, or corrected boolean condition (e.g. "If `x = -1; if (x == -1) a = 0; else a = 5; x--;` what is `x`?"). NEVER ask trivia/prose-phrase questions like "Where must the brace go?" or "What is missing before else?"!
    - Keep expected_answer SHORT, clean, and easy to type (an integer, simplified fraction, decimal, scientific notation like 6e-5, or a single short term—NEVER a long multi-term antiderivative or integral symbol).
    - NEVER write "Prove...", "Show that...", "Verify that...", or open-ended essay questions! Every question MUST ask for a concrete, typeable answer.
    - Solve BOTH problems completely from scratch inside practice_scratchpad FIRST, checking every sign, exponent, and coefficient, so expected_answer and accepted_answers are 100% verified.
@@ -311,15 +313,16 @@ Output ONLY valid JSON:
 {"confirmed_clean":bool,"subject":"Mathematics"|"Physics"|"Chemistry"|"Biology"|"Computer Science","topic":str,"error_line_id":int|null,"reason":str|null}"""
 
 CLAIM_AUDIT_PROMPT = """You are visually auditing a claimed error on a student's handwritten STEM or Computer Science sheet (no SymPy proof was available).
-Compare the claimed error DIRECTLY against the actual ink strokes in the image—inspect BOTH the flagged line AND every earlier declaration/given line it relies on (for example: array size `new int[6]` vs `new int[5]`, initial variable values, inline closing braces `}` written at the end of a statement line like `return; }`, loop bounds `<` vs `<=`, signs, exponents, coefficients, and units).
+Image 1 is the full page; Image 2 (if provided) is a HIGH-RES ZOOMED CROP centered on the flagged line and its immediate neighboring lines above and below.
+Compare the claimed error DIRECTLY against the actual ink strokes—inspect BOTH the zoomed crop AND every earlier declaration/given line it relies on (for example: array size `new int[6]` vs `new int[5]`, initial variable values, inline closing braces `}` written right after a semicolon like `return; }` — note that handwritten `}` often looks like a stylized curly S-curve or hook matching the student's other `}` braces on the page — loop bounds `<` vs `<=`, signs, exponents, coefficients, and units).
 Ignore faint ink bleeding through from the back of the page.
 
 Decide:
 - If the claimed error is GENUINELY present in the student's actual handwriting, set "error_confirmed": true and "ocr_corrections": [].
-- If the claimed error is a FALSE ALARM caused by an OCR misread on the flagged line OR an earlier line (e.g. `new int[6]` misread as `new int[5]`, or a missed inline `}`), set "error_confirmed": false and list EVERY misread line in "ocr_corrections" with its exact verbatim text from the image.
+- If the claimed error is a FALSE ALARM caused by an OCR misread on the flagged line OR an earlier line (e.g. `new int[6]` misread as `new int[5]`, or a missed inline `}` right after `return;`), set "error_confirmed": false and list EVERY misread line in "ocr_corrections" with its exact verbatim text from the image.
 
 Output ONLY valid JSON:
-{"error_confirmed":bool,"ocr_corrections":[{"id":4,"text":"..."}],"reason":str}"""
+{"error_confirmed":bool,"ocr_corrections":[{"id":10,"text":"..."}],"reason":str}"""
 
 VERIFY_HARNESS = '''
 import math
@@ -1782,25 +1785,57 @@ async def _run_logic_recheck(
     return parsed
 
 
+def _crop_context_band(orig_img: Image.Image, bbox: List[int]) -> Optional[str]:
+    """Crop a wide high-res band covering the flagged line PLUS ~1.5 lines above and below
+    so Claim Audit can inspect stylized braces, semicolons, and adjacent lines clearly."""
+    w, h = orig_img.size
+    ymin, xmin, ymax, xmax = bbox
+    line_h = max(25, ymax - ymin)
+    y1 = max(0, round((ymin - int(line_h * 1.6)) * h / 1000))
+    y2 = min(h, round((ymax + int(line_h * 1.2)) * h / 1000))
+    x1 = max(0, round(max(0, xmin - 120) * w / 1000))
+    x2 = min(w, round(min(1000, xmax + 260) * w / 1000))
+    if y2 <= y1 or x2 <= x1:
+        return None
+    crop = orig_img.crop((x1, y1, x2, y2))
+    crop = ImageEnhance.Sharpness(ImageOps.autocontrast(crop, cutoff=1)).enhance(1.4)
+    if crop.width > MAX_ZOOM_CROP_WIDTH:
+        crop = crop.resize(
+            (MAX_ZOOM_CROP_WIDTH, max(1, round(crop.height * (MAX_ZOOM_CROP_WIDTH / crop.width)))),
+            _RESAMPLE_LANCZOS,
+        )
+    buf = io.BytesIO()
+    crop.save(buf, format="JPEG", quality=88)
+    crop.close()
+    return base64.b64encode(buf.getvalue()).decode("utf-8")
+
+
 async def _verify_claimed_error_visually(
     client: httpx.AsyncClient,
     b64_image: str,
     transcription: str,
     target_id: int,
     explanation: str,
+    orig_img: Optional[Image.Image] = None,
+    target_bbox: Optional[List[int]] = None,
 ) -> Optional[dict]:
     """Visual guardrail for non-SymPy errors (CS code, Biology, Chemistry, conceptual sheets):
-    verifies against the actual handwriting that Stage 2's claimed error is NOT caused by an
-    OCR misread on the flagged line or an earlier declaration line (e.g. new int[6] vs new int[5])."""
+    verifies against both the full page and a high-res zoomed band around target_id that
+    Stage 2's claimed error is NOT caused by an OCR misread (e.g. new int[6] vs [5], or inline '}')."""
+    audit_images = [b64_image]
+    if orig_img is not None and target_bbox:
+        band_b64 = await asyncio.to_thread(_crop_context_band, orig_img, target_bbox)
+        if band_b64:
+            audit_images.append(band_b64)
     raw = await _llm_chat(
         client,
         CLAIM_AUDIT_PROMPT,
         (
             f"Current transcription:\n\n{transcription}\n\n"
             f"Claimed error on Line [{target_id}]: {explanation}\n\n"
-            f"Inspect the actual ink in the image for Line [{target_id}] and all earlier declaration/given lines it depends on. Output ONLY JSON."
+            f"Inspect the actual ink in the zoomed crop and full page for Line [{target_id}], its preceding line, and all earlier declaration/given lines it depends on. Output ONLY JSON."
         ),
-        images=[b64_image],
+        images=audit_images,
         max_tokens=1024,
         json_mode=True,
         thinking_level="LOW",
@@ -2215,7 +2250,12 @@ async def call_cloud_llm(
         int_ids = [int(n) for item in id_list for n in re.findall(r"\d+", str(item)) if int(n) >= 2]
         claimed_id = int_ids[0] if int_ids else (lines[-1]["id"] if lines else 2)
         claimed_expl = str(parsed.get("hidden_explanation") or parsed.get("error_display_name") or "")
-        audit = await _verify_claimed_error_visually(client, raw_b64_image, transcription, claimed_id, claimed_expl)
+        claimed_txt = str(parsed.get("error_line_transcription") or "")
+        claimed_bbox = await _locate_cached(claimed_id, text_override=claimed_txt)
+        audit = await _verify_claimed_error_visually(
+            client, raw_b64_image, transcription, claimed_id, claimed_expl,
+            orig_img=orig_img, target_bbox=claimed_bbox,
+        )
         if audit and not audit.get("error_confirmed", True):
             corrected_t, changed = _apply_ocr_corrections(transcription, audit.get("ocr_corrections") or [])
             if changed:
