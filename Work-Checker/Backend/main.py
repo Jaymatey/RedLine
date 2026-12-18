@@ -44,7 +44,7 @@ except ImportError:
 # ---------------------------------------------------------------------------
 # NVIDIA NIM Configuration (only NVIDIA_API_KEY is required)
 # Guardrail: automatically ignore stale weak-model overrides (lightning/nano/mini)
-# Vision cascade: Nemotron 3.5 Super VL 120B -> Qwen 4 35B VL
+# Vision cascade: Qwen 4 35B VL -> Nemotron 3.5 Super VL 120B
 # Text cascade:   Nemotron 3.5 Super VL 120B -> Qwen 4 35B -> Nemotron 3 Ultra 550B
 # ---------------------------------------------------------------------------
 def _env_model(var_name: str, default: str) -> str:
@@ -93,7 +93,7 @@ ALLOWED_ORIGINS = [
 # Memory & image guardrails tuned for Render Free (512 MB RAM, 0.1 vCPU)
 MAX_UPLOAD_BYTES = 10 * 1024 * 1024
 MAX_FULL_IMAGE_DIM = 1600
-PIPELINE_VERSION = "v8-phone-fast-mathtype"
+PIPELINE_VERSION = "v9-prose-math-fix"
 MAX_AI_IMAGE_DIM = 1024
 MAX_ZOOM_CROP_WIDTH = 860
 MAX_CACHE_ENTRIES = 6
@@ -303,7 +303,7 @@ CORE GRADING RULES (ZERO FALSE POSITIVES):
    - NEVER write "Prove...", "Show that...", "Verify that...", or open-ended essay questions! Every question MUST ask for a concrete, typeable answer.
    - Solve BOTH problems completely from scratch inside practice_scratchpad FIRST, checking every sign, exponent, and coefficient, so expected_answer and accepted_answers are 100% verified.
    - NO-SPOILER RULE: Neither the questions nor the hints may mention or reveal what went wrong on the student's uploaded sheet. Keep each hint under 18 words, nudging only the next step for THAT micro-drill.
-   - CLEAN FORMATTING: Wrap math in single $...$ (NEVER $$...$$). Escape all backslashes properly in JSON. Never put a semicolon or colon right after the action verb (write "Simplify $...$", NOT "Simplify; $...$"). Use proper LaTeX math typography everywhere in question, hint, and hidden_explanation: write $\\theta$, $\\phi$, $\\alpha$, $\\beta$, $\\pi$, $\\Delta$, $\\mu$, $\\lambda$, $\\omega$, $\\sin^{-1}$, $\\cot^{-1}$, $\\frac{a}{b}$ (NEVER write plain English words like "theta", "phi", "alpha", "pi" or raw "arcsin"/"arccot" inside math expressions). Use PLAIN ASCII ONLY in expected_answer and accepted_answers (NEVER unicode × or superscripts like 10^{-3} inside expected_answer — write "1.256e-3 T" or "0.001256 T"). Keep answer_format_hint generic.
+   - CLEAN FORMATTING: Wrap ONLY mathematical formulas/symbols in single $...$ (NEVER $$...$$ and NEVER put English prose sentences inside $...$). Escape all backslashes properly in JSON. Never put a semicolon or colon right after the action verb (write "Simplify $...$", NOT "Simplify; $...$"). Use proper LaTeX math typography everywhere in question, hint, and hidden_explanation: write $\\theta$, $\\phi$, $\\alpha$, $\\beta$, $\\pi$, $\\Delta$, $\\mu$, $\\lambda$, $\\omega$, $\\sin^{-1}$, $\\cot^{-1}$, $\\frac{a}{b}$ (NEVER write plain English words like "theta", "phi", "alpha", "pi" or raw "arcsin"/"arccot" inside math expressions). Use PLAIN ASCII ONLY in expected_answer and accepted_answers (NEVER unicode × or superscripts like 10^{-3} inside expected_answer — write "1.256e-3 T" or "0.001256 T"). Keep answer_format_hint generic.
 
 6. REFERENCE RUBRIC (WHEN NO SYMPY LOG IS PRESENT):
    - Always fill `"reference_rubric"` FIRST before deciding `"has_error"`:
@@ -2893,6 +2893,74 @@ def _polish_prose_math_terms(segment: str) -> str:
     return "".join(parts)
 
 
+_MATH_IDENT_WORDS = {
+    "sin", "cos", "tan", "cot", "sec", "csc", "asin", "acos", "atan", "acot", "asec", "acsc",
+    "arcsin", "arccos", "arctan", "arccot", "arcsec", "arccsc", "sinh", "cosh", "tanh",
+    "ln", "log", "exp", "lim", "sqrt", "abs", "pi", "inf", "infty", "mod", "max", "min",
+    "dx", "dy", "dz", "dt", "du", "dv", "dr", "ds", "dtheta", "dphi",
+    "alpha", "beta", "gamma", "delta", "epsilon", "varepsilon", "zeta", "eta", "theta",
+    "vartheta", "iota", "kappa", "lambda", "mu", "nu", "xi", "rho", "sigma", "tau",
+    "phi", "varphi", "chi", "psi", "omega",
+    "wb", "hz", "pa", "mol", "kg", "km", "cm", "mm", "ms", "kj", "ml",
+}
+_RE_LATEX_CMD = re.compile(r"\\[a-zA-Z]+")
+_RE_PROSE_WORD_2PLUS = re.compile(r"\b[a-zA-Z]{2,}\b")
+
+# Matches standalone inline math formulas inside English prose (including implicit multiplication
+# like `24x(3x^2 + 1)^3` or `4(3x^2 + 1)^3 * 3x`) without ever swallowing English words.
+_MATH_CMD = r"\\(?!times\b|cdot\b)[a-zA-Z]+(?:\{[^{}]*\})*"
+_MATH_POW = r"(?:\s*(?:\^|\*\*)\s*(?:\{[^{}]+\}|\([^()]+\)|[+-]?\d+|[a-zA-Z]))*"
+_MATH_FACTOR = rf"(?:(?:\d+(?:\.\d+)?\s*)?(?:[a-zA-Z]\b|\([^()]+\)|{_MATH_CMD})|\d+(?:\.\d+)?){_MATH_POW}"
+_MATH_TERM = rf"(?:{_MATH_FACTOR})(?:\s*(?:\([^()]+\){_MATH_POW}|{_MATH_CMD}{_MATH_POW}))*"
+_RE_INLINE_MATH_CHUNK = re.compile(
+    rf"(?<![a-zA-Z])"
+    rf"(?:[+-]\s*)?"
+    rf"{_MATH_TERM}"
+    rf"(?:\s*(?:[+\-*/×·=]|\\times|\\cdot)\s*{_MATH_TERM})*"
+)
+
+
+def _is_pure_math_expr(text: str) -> bool:
+    """Return True ONLY if `text` is a standalone math expression with NO English prose words."""
+    stripped = _RE_LATEX_TEXT_SPLIT.sub("", text)
+    stripped = _RE_LATEX_CMD.sub("", stripped)
+    for w in _RE_PROSE_WORD_2PLUS.findall(stripped):
+        if w.lower() not in _MATH_IDENT_WORDS:
+            return False
+    return bool(stripped.strip())
+
+
+def _contains_prose_inside_math(expr: str) -> bool:
+    """Detect when a model accidentally wrapped an English prose sentence inside `$...$`."""
+    stripped = _RE_LATEX_TEXT_SPLIT.sub("", expr)
+    stripped = _RE_LATEX_CMD.sub(" ", stripped)
+    prose_words = [w for w in _RE_PROSE_WORD_2PLUS.findall(stripped) if w.lower() not in _MATH_IDENT_WORDS]
+    return len(prose_words) >= 2
+
+
+def _wrap_inline_math_in_prose(text: str) -> str:
+    """Surgically wrap unwrapped math formulas (e.g. `4(3x^2 + 1)^3 * 3x`, `3x^2 + 1`, `24x(3x^2 + 1)^3`)
+    inside English prose in `$...$` while preserving every English word and space."""
+    parts = re.split(r"(\$[^$]+?\$)", text)
+    for idx, p in enumerate(parts):
+        if p.startswith("$") and p.endswith("$"):
+            continue
+
+        def _repl_chunk(m: re.Match) -> str:
+            raw = m.group(0)
+            lead_ws = raw[: len(raw) - len(raw.lstrip())]
+            trail_ws = raw[len(raw.rstrip()) :]
+            core = raw.strip()
+            if not re.search(r"[\^*×·\\]|\d+[a-zA-Z]|\([^()]*[\^+\-*/][^()]*\)", core):
+                return raw
+            if not _is_pure_math_expr(core):
+                return raw
+            return f"{lead_ws}${_normalize_latex_segment(core)}${trail_ws}"
+
+        parts[idx] = _RE_INLINE_MATH_CHUNK.sub(_repl_chunk, p)
+    return "".join(parts)
+
+
 def format_readable_math(text: str) -> str:
     if not text:
         return ""
@@ -2902,16 +2970,38 @@ def format_readable_math(text: str) -> str:
         if part.startswith("`"):
             out.append(part)
             continue
-        seg = _polish_prose_math_terms(_RE_DOUBLE_DOLLAR.sub(r"$\1$", _RE_BLOCK_BRACKET_TEX.sub(r"$\1$", _RE_INLINE_PAREN_TEX.sub(r"$\1$", part))))
+        seg = _RE_DOUBLE_DOLLAR.sub(
+            r"$\1$",
+            _RE_BLOCK_BRACKET_TEX.sub(
+                r"$\1$",
+                _RE_INLINE_PAREN_TEX.sub(r"$\1$", part),
+            ),
+        )
+        # Unwrap any `$...$` span where the LLM mistakenly put English prose inside math mode
+        if "$" in seg:
+            seg = _RE_SINGLE_DOLLAR.sub(
+                lambda m: m.group(1) if _contains_prose_inside_math(m.group(1)) else m.group(0),
+                seg,
+            )
+        if "$" not in seg:
+            prefix_m = _RE_PROMPT_PREFIX.match(seg)
+            if (
+                prefix_m
+                and _is_pure_math_expr(prefix_m.group(2).rstrip("."))
+                and (_RE_MATH_SIGNAL.search(prefix_m.group(2)) or "/" in prefix_m.group(2))
+            ):
+                trail = "." if seg.endswith(".") else ""
+                out.append(f"{prefix_m.group(1)} ${_normalize_latex_segment(prefix_m.group(2).rstrip('.'))}${trail}")
+                continue
+            if _is_pure_math_expr(seg) and _RE_MATH_SIGNAL.search(seg):
+                out.append(f"${_normalize_latex_segment(seg)}$")
+                continue
+        seg = _wrap_inline_math_in_prose(seg)
+        seg = _polish_prose_math_terms(seg)
         if "$" in seg:
             out.append(_RE_SINGLE_DOLLAR.sub(lambda m: f"${_normalize_latex_segment(m.group(1))}$", seg))
-            continue
-        prefix_m = _RE_PROMPT_PREFIX.match(seg)
-        if prefix_m and (_RE_MATH_SIGNAL.search(prefix_m.group(2)) or "/" in prefix_m.group(2)):
-            trail = "." if seg.endswith(".") else ""
-            out.append(f"{prefix_m.group(1)} ${_normalize_latex_segment(prefix_m.group(2).rstrip('.'))}${trail}")
-            continue
-        out.append(f"${_normalize_latex_segment(seg)}$" if _RE_MATH_SIGNAL.search(seg) else seg)
+        else:
+            out.append(seg)
     return "".join(out)
 
 
