@@ -192,7 +192,7 @@ Transcribe every logical problem statement and solution step cleanly in ONE comp
   * Keep EVERY distinct mathematical, physics, chemistry, or code step/equation as its own separate entry (id = 2, 3, ...). If one long equation wraps onto a continuation line (e.g. a trailing "× (...)" directly underneath), merge that wrapped continuation into the same equation entry.
   * Transcribe VERBATIM as clean plain text/LaTeX (or exact code):
     - Inspect EVERY glyph with extreme care: powers of 10 (e.g. 10^{-2} vs 10^{-3} vs 10^{-4} vs 10^{-6}), exponents, stacked fractions, inverse superscripts (^{-1} vs no ^{-1}), primes, subscripts, radicals, +/- signs, decimal points, physical units, chemical subscripts/charges, and code operators (=, ==, <=, <).
-    - Calibrate the student's handwriting across ALL lines (especially line 1 and the boxed/final answer) to disambiguate lookalike glyphs (open-top 4 vs 5/h/9, 2 vs z, 1 vs 7/l, 0 vs 6, 5 vs s, t vs +, u vs v, n vs h).
+    - Calibrate the student's handwriting across ALL lines (especially line 1 and the boxed/final answer) to disambiguate lookalike glyphs (open-top 4 vs 3/5/h/9 — especially in exponents like 10^{-4} vs 10^{-3} — and 2 vs z, 1 vs 7/l, 0 vs 6, 5 vs s, t vs +, u vs v, n vs h).
     - NEVER silently auto-correct a student's mistake! Transcribe EXACTLY what the student wrote (wrong exponent, dropped sign, missing ^{-1}, wrong coefficient, wrong unit, or off-by-one loop bound).
 
 Output ONLY valid JSON:
@@ -203,8 +203,8 @@ LOCATE_LINE_PROMPT = """You are locating ONE specific handwritten or typed line 
 - ORANGE vertical gridlines and ORANGE top/bottom edge numbers show X (0 = left edge, 1000 = right edge).
 
 Locate the EXACT single line matching the Target text (use Previous/Next line context to be 100% certain).
-Read its tight bounding box DIRECTLY off the blue Y ruler and orange X ruler, enclosing the FULL horizontal span (from leftmost symbol or '=' sign to rightmost digit/unit) and FULL vertical height (including stacked fractions, exponents, and superscripts) of ONLY that single target line.
-Do NOT include neighboring lines above or below.
+Read its tight bounding box DIRECTLY off the blue Y ruler and orange X ruler, enclosing the FULL horizontal span (from leftmost symbol or '=' sign to rightmost digit/unit) and FULL vertical height (including stacked fractions, exponents, superscripts, and any wrapped continuation like '× (...)' belonging to this same equation).
+Place ymin right at the top of this line's ink and ymax right at the bottom of THIS line's ink—NEVER stretch ymax down onto the next separate '=' equation line below, and NEVER include neighboring lines above or below.
 
 Output ONLY valid JSON:
 {"ymin": 500, "xmin": 150, "ymax": 560, "xmax": 820}"""
@@ -243,6 +243,9 @@ ZOOM_LINE_PROMPT = (
     "Read the actual ink strokes directly from the cropped image(s)—do NOT guess from memory. "
     "Pay special attention to visually confusable handwritten glyphs (such as powers of 10 like 10^{-2} vs 10^{-3} vs 10^{-4}, open-top 4 vs 5/h/9, 2 vs z, 1 vs 7/l, 0 vs 6, minus vs equals, exponents, inverse superscripts ^{-1}, primes, fractions, radicals, units, and code operators). "
     "Use the surrounding notation context ONLY to calibrate the student's handwriting style and symbol names—NEVER fix a genuine mathematical, scientific, or coding error.\n"
+    "If this single equation wraps onto a continuation line (e.g. a trailing '× (...)' directly underneath), join it into ONE line separated by a space. "
+    "ALWAYS wrap stacked fractions in parentheses as (numerator)/(denominator) (e.g. ((2A - 1A)/(0.1s))) so grouping is exact. "
+    "If another separate equation line (starting with '=') peeks in at the bottom of the crop, IGNORE it. "
     "Output ONLY the single verbatim transcribed line (no line number prefix, no commentary, no $$ wrapper)."
 )
 
@@ -268,7 +271,7 @@ CORE GRADING RULES (ZERO FALSE POSITIVES):
    - hidden_explanation: crisp, crystal-clear 1-2 sentences comparing the erroneous line directly against the previous valid line and showing the exact right value or transformation.
 5. SOCRATIC MICRO-DRILLS (TARGET THE EXACT ERROR STEP — NEVER CLONE LINE [1]):
    - Generate EXACTLY TWO short, single-line, ATOMIC practice problems (under 15 words each, NO newlines) that isolate and test ONLY the specific micro-operation/rule that broke between the previous valid line and the erroneous line—with fresh numbers/expressions.
-   - NEVER repeat or clone the full multi-step main question from Line [1]!
+   - NEVER repeat or clone the full multi-step main question from Line [1], and NEVER reuse the exact same numbers/constants from the student's calculation—always swap in completely different numbers!
      * Example (Algebra/Factoring slip inside a long integral): If the error is dropping a factor when pulling a fraction out of a square root or simplifying $3 \\cdot \\frac{1}{2} \\cdot (\\frac{1}{3})^2$, ask them to simplify a fresh radical scaling or coefficient product (e.g. "Simplify $4 \\cdot \\frac{1}{2} \\cdot (\\frac{1}{4})^2$ as a fraction." or "Find $k$ if $5\\sqrt{x^2 - \\frac{1}{25}} = k\\sqrt{25x^2 - 1}$."), NOT to solve another full integral!
      * Example (Sign/Exponent/Power-of-10 slip in Physics or Chemistry): Ask ONLY for the isolated power-of-10 product, unit conversion, or sign step (e.g. "Compute $(2 \\times 10^{-2}) \\times (3 \\times 10^{-3})$."), NOT another multi-step word problem.
      * Example (Inverse-function or inner-derivative slip): Ask ONLY for that single inverse evaluation or inner derivative step, NOT the whole multi-line derivation.
@@ -1273,10 +1276,13 @@ def _make_ruler_overlay_b64(orig_img: Image.Image) -> str:
     except TypeError:
         font = ImageFont.load_default()
 
-    for y_val in range(50, 1000, 50):
+    for y_val in range(25, 1000, 25):
         py = round(y_val * h / 1000)
+        if y_val % 50 != 0:
+            draw.line([(0, py), (w, py)], fill=(0, 120, 255, 22), width=1)
+            continue
         is_major = y_val % 100 == 0
-        draw.line([(0, py), (w, py)], fill=(0, 120, 255, 65 if is_major else 35), width=1)
+        draw.line([(0, py), (w, py)], fill=(0, 120, 255, 80 if is_major else 48), width=1)
         lbl = str(y_val)
         tb = draw.textbbox((0, 0), lbl, font=font)
         tw, th = tb[2] - tb[0], tb[3] - tb[1]
@@ -1322,9 +1328,9 @@ def _parse_located_bbox(raw_text: str) -> Optional[List[int]]:
     if (ymax - ymin) < 10 or (ymax - ymin) > 320 or (xmax - xmin) < 25:
         return None
     return [
-        max(0, ymin - 4),
+        max(0, ymin - 2),
         max(0, xmin - 4),
-        min(1000, ymax + 6),
+        min(1000, ymax + 2),
         min(1000, xmax + 4),
     ]
 
@@ -1370,7 +1376,7 @@ def _crop_bbox_images(orig_img: Image.Image, bbox: List[int]) -> List[str]:
     y1, y2 = round(ymin * h / 1000), round(ymax * h / 1000)
     x1, x2 = round(xmin * w / 1000), round(xmax * w / 1000)
 
-    pad_y = max(18, round((y2 - y1) * 0.30))
+    pad_y = max(12, round((y2 - y1) * 0.22))
     pad_x = max(28, round(w * 0.04))
     crop = orig_img.crop((max(0, x1 - pad_x), max(0, y1 - pad_y), min(w, x2 + pad_x), min(h, y2 + pad_y)))
     crop = ImageOps.autocontrast(crop, cutoff=1)
@@ -1505,11 +1511,39 @@ def _missing_step_lines(transcription: str, verification_out: str) -> List[int]:
     return [k for k in t_ids if k not in matched]
 
 
+_RE_CONT_LINE = re.compile(r"^(?:[×*·+/\-\(]|\\(?:times|cdot|div|left)\b)")
+_RE_NEW_EQ_LINE = re.compile(r"^(?:=|⇒|⟹|→|\\(?:Rightarrow|implies|rightarrow)\b)")
+
+
+def _extract_single_logical_zoom_line(raw_zoom: str) -> str:
+    """Keep the first transcribed equation line, merge any wrapped continuation lines
+    (e.g. a trailing '× (...)' directly beneath), and STOP before the next separate
+    equation line starting with '=' / '⇒' / '→'."""
+    parts = []
+    for raw_ln in raw_zoom.splitlines():
+        ln = re.sub(r"^\s*\[?\d+\]?\s*", "", raw_ln.strip())
+        ln = re.sub(r"\$\$+$", "$", ln).strip()
+        if not ln:
+            continue
+        if not parts:
+            parts.append(ln)
+            continue
+        if _RE_NEW_EQ_LINE.match(ln):
+            break
+        if _RE_CONT_LINE.match(ln):
+            parts.append(ln)
+        else:
+            break
+    return " ".join(parts).strip()
+
+
 def _replace_transcription_line(transcription: str, line_id: int, new_text: str) -> str:
     stripped = new_text.strip()
     if not stripped:
         return transcription
-    clean_new = re.sub(r"\$\$+$", "$", re.sub(r"^\s*\[?\d+\]?\s*", "", stripped.splitlines()[0]).strip())
+    clean_new = _extract_single_logical_zoom_line(stripped)
+    if not clean_new:
+        return transcription
     out_lines, replaced = [], False
     pat = re.compile(rf"^\s*\[?{line_id}\]\s*.*$")
     for ln in transcription.splitlines():
@@ -1672,13 +1706,13 @@ async def _zoom_verify_single_line(
     )
     if not zoomed_line:
         return transcription, False
-    print(f"--> Zoomed Line [{target_id}]: {zoomed_line}")
+    print(f"--> Zoomed Line [{target_id}]: {zoomed_line!r}")
     updated = _replace_transcription_line(transcription, target_id, zoomed_line)
     new_line = _get_transcription_line(updated, target_id)
     if _normalize_math_diff(new_line) == _normalize_math_diff(old_line):
         return transcription, False
     if (_starts_with_connector(old_line) and not _starts_with_connector(new_line)) or (
-        bool(old_line) and len(new_line) < len(old_line) * 0.65
+        bool(old_line) and len(new_line) < len(old_line) * 0.55
     ):
         return transcription, False
     return updated, True
