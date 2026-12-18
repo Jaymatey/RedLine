@@ -1604,6 +1604,16 @@ def parse_llm_json(raw_text: str) -> dict:
 
 def _parse_stage1_lines(raw_text: str) -> Tuple[str, list]:
     obj = _try_parse_json_with_key(raw_text, "lines")
+    if obj is None and raw_text:
+        for suffix in ("}", "]}", '"}]}'):
+            obj = _try_parse_json_with_key(raw_text.rstrip() + suffix, "lines")
+            if obj is not None:
+                break
+    if obj is None and raw_text:
+        # Regex fallback if JSON has minor syntax corruption
+        matches = re.findall(r'"id"\s*:\s*(\d+)\s*,\s*"text"\s*:\s*"((?:\\.|[^"\\])*)"', raw_text)
+        if matches:
+            obj = {"lines": [{"id": int(k), "text": v.replace('\\"', '"').replace("\\\\", "\\")} for k, v in matches]}
     if obj is None:
         return raw_text.strip(), []
     raw_lines = obj.get("lines")
