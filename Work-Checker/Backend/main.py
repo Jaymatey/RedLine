@@ -48,11 +48,32 @@ def _env_model(var_name: str, default: str) -> str:
 GEMINI_API_KEY = (
     os.getenv("GEMINI_API_KEY", "").strip()
     or os.getenv("GOOGLE_API_KEY", "").strip()
+<<<<<<< HEAD
+=======
 )
 GEMINI_BASE_URL = os.getenv(
     "GEMINI_BASE_URL", "https://generativelanguage.googleapis.com/v1beta"
 ).strip().rstrip("/")
 
+GEMINI_VISION_MODEL = _env_model("GEMINI_VISION_MODEL", "gemini-4-hydrogen")
+GEMINI_VISION_FALLBACK = _env_model("GEMINI_VISION_FALLBACK", "gemini-3.8-flash")
+GEMINI_VISION_FALLBACK_2 = _env_model("GEMINI_VISION_FALLBACK_2", "gemini-3.5-flash-lite")
+
+GEMINI_TEXT_MODEL = _env_model("GEMINI_TEXT_MODEL", "gemini-4-hydrogen")
+GEMINI_TEXT_FALLBACK = _env_model("GEMINI_TEXT_FALLBACK", "gemini-3.8-flash")
+GEMINI_TEXT_FALLBACK_2 = _env_model("GEMINI_TEXT_FALLBACK_2", "gemini-3.5-flash-lite")
+
+GEMINI_DEEP_THINKING = os.getenv("GEMINI_DEEP_THINKING", "false").strip().lower() in (
+    "1",
+    "true",
+    "yes",
+>>>>>>> e37d1ca (Fix Gemini free-tier cascade, timeouts, and cooldown handling)
+)
+GEMINI_BASE_URL = os.getenv(
+    "GEMINI_BASE_URL", "https://generativelanguage.googleapis.com/v1beta"
+).strip().rstrip("/")
+
+<<<<<<< HEAD
 GEMINI_VISION_MODEL = _env_model("GEMINI_VISION_MODEL", "gemini-4-neon")
 GEMINI_VISION_FALLBACK = _env_model("GEMINI_VISION_FALLBACK", "gemini-4-hydrogen")
 GEMINI_VISION_FALLBACK_2 = _env_model("GEMINI_VISION_FALLBACK_2", "gemini-3.5-flash-lite")
@@ -61,6 +82,8 @@ GEMINI_TEXT_MODEL = _env_model("GEMINI_TEXT_MODEL", "gemini-4-neon")
 GEMINI_TEXT_FALLBACK = _env_model("GEMINI_TEXT_FALLBACK", "gemini-4-hydrogen")
 GEMINI_TEXT_FALLBACK_2 = _env_model("GEMINI_TEXT_FALLBACK_2", "gemini-3.5-flash-lite")
 
+=======
+>>>>>>> e37d1ca (Fix Gemini free-tier cascade, timeouts, and cooldown handling)
 GEMINI_VISION_CASCADE = [
     m
     for m in dict.fromkeys(
@@ -1033,6 +1056,7 @@ def _split_data_uri(b64_img: str) -> Tuple[str, str]:
     return "image/jpeg", b64_img
 
 
+<<<<<<< HEAD
 def _build_gemini_generation_config(
     model_name: str,
     *,
@@ -1047,13 +1071,56 @@ def _build_gemini_generation_config(
     if lvl == "HIGH":
         out_tokens = max(max_tokens, 16384)
     elif lvl == "MEDIUM":
+=======
+_DISABLED_MODELS: Set[str] = set()
+
+
+def _resolve_thinking_level(model_name: str, requested_level: str, stage_label: str) -> str:
+    low_name = model_name.lower()
+    lvl = (requested_level or "LOW").lower()
+    lbl = (stage_label or "").lower()
+
+    # Step down aggressive thinking on latency-sensitive stages unless GEMINI_DEEP_THINKING=true
+    if not GEMINI_DEEP_THINKING and "repair" not in lbl:
+        if lvl == "high":
+            lvl = "medium"
+        elif lvl == "medium":
+            lvl = "low"
+
+    # Keep Flash-Lite genuinely fast; never send "minimal" to Gemini 4 (causes HTTP 400)
+    if "flash-lite" in low_name:
+        if lvl == "low" and any(k in lbl for k in ("locate", "zoom", "drill")):
+            return "minimal"
+        return "low"
+    return lvl
+
+
+def _build_gemini_generation_config(
+    model_name: str,
+    *,
+    max_tokens: int,
+    json_mode: bool,
+    thinking_level: str,
+    has_images: bool,
+) -> dict:
+    low_name = model_name.lower()
+    lvl = (thinking_level or "low").lower()
+
+    if lvl == "high":
+        out_tokens = max(max_tokens, 16384)
+    elif lvl == "medium":
+>>>>>>> e37d1ca (Fix Gemini free-tier cascade, timeouts, and cooldown handling)
         out_tokens = max(max_tokens, 8192)
     else:
         out_tokens = max(max_tokens, 4096)
 
     gen_cfg: dict = {"maxOutputTokens": out_tokens}
 
+<<<<<<< HEAD
     if lvl == "LOW":
+=======
+    if lvl in ("minimal", "low"):
+>>>>>>> e37d1ca (Fix Gemini free-tier cascade, timeouts, and cooldown handling)
         gen_cfg["temperature"] = 0.15
 
     if json_mode:
@@ -1063,11 +1130,18 @@ def _build_gemini_generation_config(
         gen_cfg["mediaResolution"] = "MEDIA_RESOLUTION_HIGH"
 
     if "gemini-2.5" in low_name:
+<<<<<<< HEAD
         budget_map = {"LOW": 1024, "MEDIUM": 4096, "HIGH": 8192}
         gen_cfg["thinkingConfig"] = {"thinkingBudget": budget_map.get(lvl, 2048)}
     elif "gemini-3" in low_name or "gemini-4" in low_name:
         level_map = {"LOW": "LOW", "MEDIUM": "MEDIUM", "HIGH": "HIGH"}
         gen_cfg["thinkingConfig"] = {"thinkingLevel": level_map.get(lvl, "LOW")}
+=======
+        budget_map = {"minimal": 0, "low": 1024, "medium": 4096, "high": 8192}
+        gen_cfg["thinkingConfig"] = {"thinkingBudget": budget_map.get(lvl, 1024)}
+    elif "gemini-3" in low_name or "gemini-4" in low_name:
+        gen_cfg["thinkingConfig"] = {"thinkingLevel": lvl}
+>>>>>>> e37d1ca (Fix Gemini free-tier cascade, timeouts, and cooldown handling)
 
     return gen_cfg
 
@@ -1123,9 +1197,15 @@ async def _llm_chat(
     user_parts.append({"text": user_content})
 
     now = time.monotonic()
-    models_to_try = [m for m in ordered if _MODEL_COOLDOWN_UNTIL.get(m, 0.0) <= now] + [
-        m for m in ordered if _MODEL_COOLDOWN_UNTIL.get(m, 0.0) > now
-    ]
+    eligible = [m for m in ordered if m not in _DISABLED_MODELS]
+    if not eligible:
+        eligible = list(ordered)
+    ready = [m for m in eligible if _MODEL_COOLDOWN_UNTIL.get(m, 0.0) <= now]
+    cooling = sorted(
+        [m for m in eligible if _MODEL_COOLDOWN_UNTIL.get(m, 0.0) > now],
+        key=lambda m: _MODEL_COOLDOWN_UNTIL.get(m, 0.0),
+    )
+    models_to_try = ready + cooling
 
     headers = {
         "x-goog-api-key": api_key,
@@ -1139,11 +1219,19 @@ async def _llm_chat(
 
     for m_idx, model_name in enumerate(models_to_try):
         url = f"{GEMINI_BASE_URL}/models/{model_name}:generateContent"
+<<<<<<< HEAD
+=======
+        eff_lvl = _resolve_thinking_level(model_name, thinking_level, stage_label)
+>>>>>>> e37d1ca (Fix Gemini free-tier cascade, timeouts, and cooldown handling)
         gen_cfg = _build_gemini_generation_config(
             model_name,
             max_tokens=max_tokens,
             json_mode=json_mode,
+<<<<<<< HEAD
             thinking_level=lvl,
+=======
+            thinking_level=eff_lvl,
+>>>>>>> e37d1ca (Fix Gemini free-tier cascade, timeouts, and cooldown handling)
             has_images=bool(images),
         )
         payload: dict = {
@@ -1154,7 +1242,11 @@ async def _llm_chat(
             payload["systemInstruction"] = {"parts": [{"text": system_prompt}]}
 
         has_fallback_left = m_idx < len(models_to_try) - 1
+<<<<<<< HEAD
         req_timeout = (45.0 if lvl == "HIGH" else 30.0) if has_fallback_left else 95.0
+=======
+        req_timeout = 85.0 if eff_lvl in ("medium", "high") else 60.0
+>>>>>>> e37d1ca (Fix Gemini free-tier cascade, timeouts, and cooldown handling)
 
         for attempt in range(2):
             try:
@@ -1162,10 +1254,23 @@ async def _llm_chat(
                     url, headers=headers, json=payload, timeout=req_timeout
                 )
             except httpx.HTTPError as net_err:
-                last_status, last_text = 503, str(net_err)
-                _MODEL_COOLDOWN_UNTIL[model_name] = time.monotonic() + 90.0
+                err_name = type(net_err).__name__
+                last_status, last_text = 503, f"{err_name}: {net_err}"
+                # If a deeper thinking call timed out, drop to low thinking once before failing over
+                if (
+                    isinstance(net_err, httpx.TimeoutException)
+                    and attempt == 0
+                    and eff_lvl in ("medium", "high")
+                    and "thinkingConfig" in payload["generationConfig"]
+                ):
+                    eff_lvl = "low"
+                    payload["generationConfig"]["thinkingConfig"] = {"thinkingLevel": "low"}
+                    req_timeout = 60.0
+                    print(f"--> {stage_label} ({model_name}) {err_name}; retrying once at low thinking...")
+                    continue
+                _MODEL_COOLDOWN_UNTIL[model_name] = time.monotonic() + 30.0
                 if has_fallback_left:
-                    print(f"--> {stage_label} ({model_name}) network/timeout error; cooling down 90s & failing over...")
+                    print(f"--> {stage_label} ({model_name}) {err_name}; cooling down 30s & failing over...")
                     break
                 await asyncio.sleep(1.5)
                 continue
@@ -1175,7 +1280,11 @@ async def _llm_chat(
                 dt = time.monotonic() - t0
                 usage = data.get("usageMetadata") or {}
                 print(
+<<<<<<< HEAD
                     f"--> {stage_label} ({model_name}) {dt:.2f}s | "
+=======
+                    f"--> {stage_label} ({model_name}, think={eff_lvl}) {dt:.2f}s | "
+>>>>>>> e37d1ca (Fix Gemini free-tier cascade, timeouts, and cooldown handling)
                     f"in={usage.get('promptTokenCount', 0)} "
                     f"out={usage.get('candidatesTokenCount', 0)} "
                     f"think={usage.get('thoughtsTokenCount', 0)}"
@@ -1215,10 +1324,14 @@ async def _llm_chat(
                 if "mediaresolution" in low_err and "mediaResolution" in payload["generationConfig"]:
                     payload["generationConfig"].pop("mediaResolution", None)
                     stripped = True
+<<<<<<< HEAD
                 if (
                     "thinking" in low_err
                     and "thinkingConfig" in payload["generationConfig"]
                 ):
+=======
+                if "thinking" in low_err and "thinkingConfig" in payload["generationConfig"]:
+>>>>>>> e37d1ca (Fix Gemini free-tier cascade, timeouts, and cooldown handling)
                     payload["generationConfig"].pop("thinkingConfig", None)
                     stripped = True
                 if not stripped and (
@@ -1232,9 +1345,15 @@ async def _llm_chat(
                     continue
 
             if resp.status_code in (403, 404):
+<<<<<<< HEAD
                 _MODEL_COOLDOWN_UNTIL[model_name] = time.monotonic() + 3600.0
                 if has_fallback_left:
                     print(f"--> {stage_label} ({model_name}) HTTP {resp.status_code}; cooling down 1h & failing over...")
+=======
+                _DISABLED_MODELS.add(model_name)
+                if has_fallback_left:
+                    print(f"--> {stage_label} ({model_name}) HTTP {resp.status_code}; disabling & failing over...")
+>>>>>>> e37d1ca (Fix Gemini free-tier cascade, timeouts, and cooldown handling)
                     break
                 raise HTTPException(
                     status_code=resp.status_code,
@@ -1247,21 +1366,36 @@ async def _llm_chat(
                     or "not available on the free tier" in low_err
                     or "free_tier" in low_err
                 )
+<<<<<<< HEAD
                 cooldown_s = 3600.0 if is_tier_zero else 60.0
                 _MODEL_COOLDOWN_UNTIL[model_name] = time.monotonic() + cooldown_s
                 if has_fallback_left:
                     reason = "paid-tier only" if is_tier_zero else "429 rate limit"
                     print(f"--> {stage_label} ({model_name}) {reason}; instant failover...")
                     break
+=======
+                if is_tier_zero:
+                    _DISABLED_MODELS.add(model_name)
+                    print(f"--> {stage_label} ({model_name}) paid-tier only; permanently disabling & skipping...")
+                    break
+                _MODEL_COOLDOWN_UNTIL[model_name] = time.monotonic() + 45.0
+                if has_fallback_left:
+                    print(f"--> {stage_label} ({model_name}) 429 rate limit; instant failover...")
+                    break
+>>>>>>> e37d1ca (Fix Gemini free-tier cascade, timeouts, and cooldown handling)
                 wait_s = 2.5 * (attempt + 1)
                 print(f"--> {stage_label} ({model_name}) 429; retrying in {wait_s:.1f}s...")
                 await asyncio.sleep(wait_s)
                 continue
 
             if resp.status_code in (500, 502, 503, 504):
+<<<<<<< HEAD
                 _MODEL_COOLDOWN_UNTIL[model_name] = time.monotonic() + 90.0
+=======
+                _MODEL_COOLDOWN_UNTIL[model_name] = time.monotonic() + 45.0
+>>>>>>> e37d1ca (Fix Gemini free-tier cascade, timeouts, and cooldown handling)
                 if has_fallback_left:
-                    print(f"--> {stage_label} ({model_name}) HTTP {resp.status_code}; cooling down 90s & failing over...")
+                    print(f"--> {stage_label} ({model_name}) HTTP {resp.status_code}; cooling down 45s & failing over...")
                     break
                 await asyncio.sleep(1.5 * (attempt + 1))
                 continue
