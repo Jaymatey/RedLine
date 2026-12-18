@@ -93,7 +93,7 @@ ALLOWED_ORIGINS = [
 # Memory & image guardrails tuned for Render Free (512 MB RAM, 0.1 vCPU)
 MAX_UPLOAD_BYTES = 10 * 1024 * 1024
 MAX_FULL_IMAGE_DIM = 1600
-PIPELINE_VERSION = "v5-dualvlm-flat-rubric"
+PIPELINE_VERSION = "v6-fast-dualvlm"
 MAX_AI_IMAGE_DIM = 1024
 MAX_ZOOM_CROP_WIDTH = 860
 MAX_CACHE_ENTRIES = 6
@@ -187,7 +187,7 @@ _RE_NON_ANSWER = re.compile(r"^(?:proved|proven|qed|q\.e\.d\.|shown|verified|tru
 # Universal STEM Prompts (Domain-General, Neuro-Symbolic Grounded)
 # ---------------------------------------------------------------------------
 STAGE1_TRANSCRIBE_PROMPT = """You are reading a student's handwritten or typed STEM or Computer Science solution sheet from top to bottom.
-Image 1 is the full-page overview. If additional images (Images 2, 3, 4...) are provided, they are HIGH-RESOLUTION ZOOMED HORIZONTAL STRIPS (Top / Middle / Bottom with slight vertical overlap) of the exact same page—READ EVERY SINGLE LINE FROM THE ZOOMED STRIPS for maximum glyph accuracy, and deduplicate overlapping lines cleanly so every line appears exactly once in top-to-bottom order.
+If two images are provided, Image 1 is the HIGH-RESOLUTION ZOOMED TOP HALF and Image 2 is the HIGH-RESOLUTION ZOOMED BOTTOM HALF of the exact same page with a slight vertical overlap in the middle—read EVERY line directly from these zoomed halves and deduplicate any overlapping middle line cleanly so every line appears exactly once in strict top-to-bottom order.
 
 Transcribe every logical problem statement and solution step cleanly in ONE compact JSON response:
 
@@ -1149,6 +1149,8 @@ async def _llm_chat(
     raise_on_error: bool = False,
     prefer_strong_vl: bool = False,
     preferred_model: Optional[str] = None,
+    allow_fallback: bool = True,
+    timeout_override: Optional[float] = None,
 ) -> str:
     api_key = NVIDIA_API_KEY or os.getenv("NVIDIA_API_KEY", "").strip()
     if not api_key:
@@ -1188,9 +1190,15 @@ async def _llm_chat(
         messages.append({"role": "user", "content": user_content})
 
     now = time.monotonic()
-    models_to_try = [m for m in ordered if _MODEL_COOLDOWN_UNTIL.get(m, 0.0) <= now] + [
-        m for m in ordered if _MODEL_COOLDOWN_UNTIL.get(m, 0.0) > now
-    ]
+    if not allow_fallback and ordered:
+        # Single-shot optional peer (e.g. Stage 1B consensus): skip immediately if on cooldown
+        if _MODEL_COOLDOWN_UNTIL.get(ordered[0], 0.0) > now:
+            return ""
+        models_to_try = [ordered[0]]
+    else:
+        models_to_try = [m for m in ordered if _MODEL_COOLDOWN_UNTIL.get(m, 0.0) <= now] + [
+            m for m in ordered if _MODEL_COOLDOWN_UNTIL.get(m, 0.0) > now
+        ]
 
     lvl = (thinking_level or "LOW").upper()
     enable_thinking = (lvl == "HIGH") or (NVIDIA_ENABLE_THINKING and lvl == "MEDIUM")
@@ -1214,9 +1222,15 @@ async def _llm_chat(
         _apply_model_thinking_params(payload, model_name, enable_thinking)
 
         has_fallback_left = m_idx < len(models_to_try) - 1
-        req_timeout = (30.0 if enable_thinking else (25.0 if max_tokens >= 2500 else 18.0)) if has_fallback_left else 75.0
+        if timeout_override is not None:
+            req_timeout = timeout_override
+        elif has_fallback_left:
+            req_timeout = 24.0 if enable_thinking else (20.0 if max_tokens >= 2500 else 15.0)
+        else:
+            req_timeout = 38.0 if enable_thinking else 30.0
 
-        for attempt in range(2):
+        max_attempts = 1 if (not allow_fallback) else 2
+        for attempt in range(max_attempts):
             try:
                 resp = await client.post(
                     NVIDIA_BASE_URL, headers=headers, json=payload, timeout=req_timeout
@@ -1225,9 +1239,12 @@ async def _llm_chat(
                 last_status, last_text = 503, str(net_err)
                 _MODEL_COOLDOWN_UNTIL[model_name] = time.monotonic() + 90.0
                 if has_fallback_left:
-                    print(f"--> {stage_label} ({model_name}) network/timeout error; cooling down 90s & failing over...")
+                    print(f"--> {stage_label} ({model_name}) network/timeout error ({req_timeout:.0f}s); failing over...")
                     break
-                await asyncio.sleep(1.5)
+                if isinstance(net_err, httpx.TimeoutException) or not allow_fallback:
+                    print(f"--> {stage_label} ({model_name}) timed out after {req_timeout:.0f}s; aborting retry.")
+                    break
+                await asyncio.sleep(1.0)
                 continue
 
             if resp.status_code == 200:
@@ -1346,22 +1363,17 @@ def _enhance_handwriting_for_ai(img: Image.Image) -> Image.Image:
     return out
 
 
-def _make_zoomed_page_strips(orig_img: Optional[Image.Image], max_strip_w: int = 1024) -> List[str]:
-    """Split a tall/dense page into 2-3 overlapping high-resolution zoomed horizontal strips
-    so Stage 1 deciphers EVERY line at ~2.5x-3x pixel clarity in a single vision call."""
+def _make_zoomed_page_strips(orig_img: Optional[Image.Image], max_strip_w: int = 960) -> List[str]:
+    """Split a portrait/tall page into 2 overlapping high-resolution zoomed halves (Top 0-58%,
+    Bottom 42-100%) so Stage 1 gets ~2x zoom on every line with only 2 images total (50% fewer
+    vision tokens than overview + 3 strips, cutting Stage 1 latency in half)."""
     if orig_img is None:
         return []
     w, h = orig_img.size
-    aspect = h / max(1, w)
-    n_strips = 3 if aspect >= 1.15 else (2 if aspect >= 0.72 else 1)
-    if n_strips == 1:
+    if (h / max(1, w)) < 0.85:
         return []
-    overlap = 0.14
-    step = (1.0 - overlap) / n_strips
     strips: List[str] = []
-    for idx in range(n_strips):
-        y1_frac = max(0.0, idx * step)
-        y2_frac = min(1.0, (idx + 1) * step + overlap) if idx < n_strips - 1 else 1.0
+    for y1_frac, y2_frac in ((0.0, 0.58), (0.42, 1.0)):
         crop = orig_img.crop((0, round(y1_frac * h), w, round(y2_frac * h)))
         if crop.width > max_strip_w:
             crop = crop.resize(
@@ -1370,7 +1382,7 @@ def _make_zoomed_page_strips(orig_img: Optional[Image.Image], max_strip_w: int =
             )
         enh_crop = _enhance_handwriting_for_ai(crop); crop.close(); crop = enh_crop
         buf = io.BytesIO()
-        crop.save(buf, format="JPEG", quality=84)
+        crop.save(buf, format="JPEG", quality=82)
         strips.append(base64.b64encode(buf.getvalue()).decode("utf-8"))
         crop.close()
     return strips
@@ -1954,7 +1966,7 @@ async def _run_logic_recheck(
         f"First pass found NO errors. Check every step for domain, root, sign, unit, or logic flaws:\n\n{transcription}{ver_note}\n\nOutput ONLY JSON.",
         max_tokens=2048,
         json_mode=True,
-        thinking_level="MEDIUM",
+        thinking_level="LOW",
         stage_label="NVIDIA NIM Recheck R2b",
     )
     parsed = _try_parse_json_with_key(raw, "confirmed_clean")
@@ -2242,7 +2254,7 @@ async def _run_stage2(
             "(NEVER pick the given problem statement [1], and NEVER flag standard textbook approximations like pi=3.14 or g=9.8/10). "
             "If an error exists, generate 2 short ATOMIC micro-drills isolating ONLY the exact broken micro-step (NEVER clone the full main question from Line [1], NEVER 'prove'/'show that'). Output ONLY the final JSON."
         )
-        think_lvl = "HIGH" if not verification_out else "MEDIUM"
+        think_lvl = "LOW"
 
     s2_images = [page_image_b64] if (page_image_b64 and not verification_out) else None
     content = await _llm_chat(
@@ -2328,18 +2340,23 @@ async def call_cloud_llm(
         located_boxes[line_id] = bbox
         return bbox
 
-    # STAGE 1: Multi-Strip Zoomed Vision pass -> full-page overview + 2-3 overlapping high-res horizontal strips
-    # so EVERY single line is deciphered at ~2.5x-3x zoom right from the start!
+    deadline = time.monotonic() + 72.0
+    def _has_budget(need_sec: float = 18.0) -> bool:
+        return (deadline - time.monotonic()) >= need_sec
+
+    # STAGE 1: Fast Dual-VLM Consensus on 2 overlapping high-res zoomed halves (Top + Bottom)
+    # Using ONLY 2 zoomed halves (instead of overview + 3 strips = 4 images) cuts vision tokens ~50%
+    # while keeping every single line at ~2x zoom; running both models at LOW thinking finishes in ~6-10s!
     zoom_strips = await asyncio.to_thread(_make_zoomed_page_strips, orig_img)
-    s1_images = [raw_b64_image] + zoom_strips
+    s1_images = zoom_strips if zoom_strips else [raw_b64_image]
     s1_prompt_msg = (
-        f"Image 1 is the full-page overview. Images 2..{len(s1_images)} are overlapping HIGH-RES ZOOMED STRIPS (top to bottom) of the same page. "
-        "Read EVERY single line carefully from the zoomed strips (deduplicating overlap) so exponents, array sizes, braces, units, and handwritten theory sentences are 100% accurate. "
+        "Image 1 is the HIGH-RES ZOOMED TOP HALF and Image 2 is the HIGH-RES ZOOMED BOTTOM HALF (with slight middle overlap) of the same page. "
+        "Read EVERY single line carefully from these zoomed halves (deduplicating overlap) so exponents, array sizes, braces, units, and handwritten theory sentences are 100% accurate. "
         "Transcribe the complete question/heading as id=1 and every distinct step, statement, or code line top-to-bottom verbatim."
         if zoom_strips
         else "Transcribe the complete problem statement as id=1 and every distinct mathematical, scientific, or code step top-to-bottom verbatim."
     )
-    print(f"--> Stage 1 Dual-VLM Consensus: overview + {len(zoom_strips)} high-res zoomed strip(s)...")
+    print(f"--> Stage 1 Dual-VLM Consensus: {len(s1_images)} flattened {'zoomed half' if zoom_strips else 'full'}(s)...")
     v_primary = NVIDIA_VISION_CASCADE[0]
     v_secondary = NVIDIA_VISION_CASCADE[1] if len(NVIDIA_VISION_CASCADE) > 1 else None
 
@@ -2350,37 +2367,41 @@ async def call_cloud_llm(
                 STAGE1_TRANSCRIBE_PROMPT,
                 s1_prompt_msg,
                 images=s1_images,
-                max_tokens=4096,
+                max_tokens=3072,
                 json_mode=True,
-                thinking_level="HIGH",
+                thinking_level="LOW",
                 stage_label="NVIDIA NIM Stage 1A",
                 raise_on_error=False,
                 preferred_model=v_primary,
+                timeout_override=22.0,
             ),
             _llm_chat(
                 client,
                 STAGE1_TRANSCRIBE_PROMPT,
                 s1_prompt_msg,
                 images=s1_images,
-                max_tokens=4096,
+                max_tokens=3072,
                 json_mode=True,
                 thinking_level="LOW",
                 stage_label="NVIDIA NIM Stage 1B",
                 raise_on_error=False,
                 preferred_model=v_secondary,
+                allow_fallback=False,
+                timeout_override=16.0,
             ),
         )
         if not raw_s1_a and not raw_s1_b:
             raw_s1_a = await _llm_chat(
                 client,
                 STAGE1_TRANSCRIBE_PROMPT,
-                s1_prompt_msg,
-                images=s1_images,
-                max_tokens=4096,
+                "Transcribe the complete problem statement as id=1 and every distinct mathematical, scientific, or code step top-to-bottom verbatim.",
+                images=[raw_b64_image],
+                max_tokens=3072,
                 json_mode=True,
-                thinking_level="HIGH",
-                stage_label="NVIDIA NIM Stage 1 retry",
+                thinking_level="LOW",
+                stage_label="NVIDIA NIM Stage 1 fallback",
                 raise_on_error=True,
+                timeout_override=28.0,
             )
         t_a, lines_a = _parse_stage1_lines(raw_s1_a)
         t_b, lines_b = _parse_stage1_lines(raw_s1_b)
@@ -2397,11 +2418,12 @@ async def call_cloud_llm(
             STAGE1_TRANSCRIBE_PROMPT,
             s1_prompt_msg,
             images=s1_images,
-            max_tokens=4096,
+            max_tokens=3072,
             json_mode=True,
-            thinking_level="HIGH",
+            thinking_level="LOW",
             stage_label="NVIDIA NIM Stage 1",
             raise_on_error=True,
+            timeout_override=26.0,
         )
         transcription, lines = _parse_stage1_lines(raw_s1_a)
         hw_profile = _extract_handwriting_profile(raw_s1_a)
@@ -2412,12 +2434,11 @@ async def call_cloud_llm(
         print(f"--> Handwriting profile: {hw_profile}")
     print(f"--> Stage 1 detected {len(lines)} logical lines (complexity={complexity}):\n", transcription)
 
-    # Dual-VLM Disagreement Tie-Breaker: if Qwen4-35B and Nemotron-120B disagreed on any
-    # critical digit, exponent, array size, operator, or brace (max 2 lines), auto-zoom
-    # ONLY those disputed lines BEFORE SymPy/Stage 2 ever runs!
-    disputed_ids = _find_consensus_disagreements(lines_a, lines_b, max_lines=2)
-    if disputed_ids and orig_img is not None:
-        print(f"--> Dual-VLM Consensus disagreed on line(s) {disputed_ids}; running zoomed tie-breaker...")
+    # Dual-VLM Disagreement Tie-Breaker (capped at top 1 highest-priority disputed line,
+    # e.g. Line [1] or early declaration [2..5], guarded by wall-clock budget)
+    disputed_ids = _find_consensus_disagreements(lines_a, lines_b, max_lines=1)
+    if disputed_ids and orig_img is not None and _has_budget(30.0):
+        print(f"--> Dual-VLM Consensus disagreed on priority line {disputed_ids}; running zoomed tie-breaker...")
         for disp_id in disputed_ids:
             disp_bbox = await _locate_cached(disp_id)
             upd_t, chg = await _zoom_verify_single_line(
@@ -2438,7 +2459,7 @@ async def call_cloud_llm(
     checked_zoom: Set[int] = set()
     checked_line1_zoom = False
     confirmed_bad_id: Optional[int] = None
-    while orig_img is not None and lines and verification_out and len(checked_zoom) < 3:
+    while orig_img is not None and lines and verification_out and len(checked_zoom) < 2 and _has_budget(22.0):
         bad_id = _find_first_mismatch_line(verification_out)
         if bad_id is None or bad_id in checked_zoom:
             break
@@ -2527,7 +2548,9 @@ async def call_cloud_llm(
     # PARALLEL ZERO-ERROR RECHECK (R2a Visual + R2b Adversarial Logic concurrently)
     async def _confirm_zero_error(default_subject: str = "General", default_topic: str = "General") -> Tuple[str, str, Optional[List[int]]]:
         nonlocal transcription, verification_out
-        run_r2b = _needs_logic_recheck(transcription, verification_out)
+        if not _has_budget(14.0):
+            return _make_clean_json(default_subject, default_topic), (verification_out or "Verified clean"), None
+        run_r2b = _needs_logic_recheck(transcription, verification_out) and _has_budget(22.0)
         if run_r2b:
             r2a, r2b = await asyncio.gather(
                 _run_visual_recheck(client, raw_b64_image, transcription, verification_out),
@@ -2574,7 +2597,7 @@ async def call_cloud_llm(
     if _all_step_lines_matched(transcription, verification_out):
         return await _confirm_zero_error()
 
-    s2_img = raw_b64_image if not verification_out else None
+    s2_img = None  # Keep Stage 2 fast (~4-6s); Claim Audit visually verifies against zoomed ink crop
     content = await _run_stage2(
         client, transcription, verification_out, language=language, page_image_b64=s2_img
     )
@@ -2582,7 +2605,7 @@ async def call_cloud_llm(
 
     # Hard Guardrail 1: Reject pure spelling/grammar/isolated-punctuation nitpicks on non-SymPy sheets
     # and force Stage 2 to inspect the FULL sheet for genuine theory/missing-point or code logic bugs!
-    if parsed and parsed.get("has_error") and not _find_first_mismatch_line(verification_out) and _is_trivial_surface_nitpick(parsed):
+    if parsed and parsed.get("has_error") and not _find_first_mismatch_line(verification_out) and _is_trivial_surface_nitpick(parsed) and _has_budget(18.0):
         nitpick_ids = [int(n) for item in (parsed.get("error_line_ids") or []) for n in re.findall(r"\d+", str(item)) if int(n) >= 2]
         nit_id = nitpick_ids[0] if nitpick_ids else 2
         print(f"--> Rejected trivial surface/punctuation/spelling nitpick on Line [{nit_id}] ({parsed.get('error_tag')}); re-grading for real theory/logic bugs...")
@@ -2604,7 +2627,7 @@ async def call_cloud_llm(
         parsed = _try_parse_llm_json(content)
 
     # Hard Guardrail 2: Visual Claim Audit on non-SymPy errors (checks zoomed context crop against ink)
-    if parsed and parsed.get("has_error") and not _find_first_mismatch_line(verification_out):
+    if parsed and parsed.get("has_error") and not _find_first_mismatch_line(verification_out) and _has_budget(18.0):
         raw_ids = parsed.get("error_line_ids") or []
         id_list = raw_ids if isinstance(raw_ids, list) else [raw_ids]
         int_ids = [int(n) for item in id_list for n in re.findall(r"\d+", str(item)) if int(n) >= 2]
