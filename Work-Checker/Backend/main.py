@@ -49,19 +49,14 @@ def _env_model(var_name: str, default: str) -> str:
 
 NVIDIA_API_KEY = os.getenv("NVIDIA_API_KEY", "").strip()
 NVIDIA_BASE_URL = os.getenv(
-    "NVIDIA_BASE_URL", "https://integrate.api.nvidia.com/v1/chat/completions"
+    "NVIDIA_BASE_URL",
+    "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions",
 ).strip()
-NVIDIA_VISION_MODEL = _env_model(
-    "NVIDIA_VISION_MODEL", "nvidia/nemotron-3.5-super-vl-120b-a12b"
-)
-NVIDIA_VISION_FALLBACK = _env_model("NVIDIA_VISION_FALLBACK", "qwen/qwen4-35b-a3b")
-NVIDIA_TEXT_MODEL = _env_model(
-    "NVIDIA_TEXT_MODEL", "nvidia/nemotron-3.5-super-vl-120b-a12b"
-)
-NVIDIA_TEXT_FALLBACK = _env_model("NVIDIA_TEXT_FALLBACK", "qwen/qwen4-35b-a3b")
-NVIDIA_TEXT_FALLBACK_2 = _env_model(
-    "NVIDIA_TEXT_FALLBACK_2", "nvidia/nemotron-3-ultra-550b-a55b"
-)
+NVIDIA_VISION_MODEL = _env_model("NVIDIA_VISION_MODEL", "gemma-4-31b-it")
+NVIDIA_VISION_FALLBACK = _env_model("NVIDIA_VISION_FALLBACK", "gemini-3.5-flash-lite")
+NVIDIA_TEXT_MODEL = _env_model("NVIDIA_TEXT_MODEL", "gemma-4-31b-it")
+NVIDIA_TEXT_FALLBACK = _env_model("NVIDIA_TEXT_FALLBACK", "gemini-3.5-flash-lite")
+NVIDIA_TEXT_FALLBACK_2 = _env_model("NVIDIA_TEXT_FALLBACK_2", "gemini-3.5-flash-lite")
 NVIDIA_ENABLE_THINKING = os.getenv("NVIDIA_ENABLE_THINKING", "false").strip().lower() in (
     "1",
     "true",
