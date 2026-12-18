@@ -48,13 +48,10 @@ def _env_model(var_name: str, default: str) -> str:
 GEMINI_API_KEY = (
     os.getenv("GEMINI_API_KEY", "").strip()
     or os.getenv("GOOGLE_API_KEY", "").strip()
-<<<<<<< HEAD
-=======
 )
 GEMINI_BASE_URL = os.getenv(
     "GEMINI_BASE_URL", "https://generativelanguage.googleapis.com/v1beta"
 ).strip().rstrip("/")
-
 GEMINI_VISION_MODEL = _env_model("GEMINI_VISION_MODEL", "gemini-4-hydrogen")
 GEMINI_VISION_FALLBACK = _env_model("GEMINI_VISION_FALLBACK", "gemini-3.8-flash")
 GEMINI_VISION_FALLBACK_2 = _env_model("GEMINI_VISION_FALLBACK_2", "gemini-3.5-flash-lite")
