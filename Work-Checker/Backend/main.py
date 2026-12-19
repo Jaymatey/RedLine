@@ -40,16 +40,9 @@ try:
 except ImportError:
     pass
 
-
-# ---------------------------------------------------------------------------
-# NVIDIA NIM Configuration (only NVIDIA_API_KEY is required)
-# Guardrail: automatically ignore stale weak-model overrides (lightning/nano/mini)
-# Vision cascade: Qwen 4 35B VL -> Nemotron 3.5 Super VL 120B
-# Text cascade:   Nemotron 3.5 Super VL 120B -> Qwen 4 35B -> Nemotron 3 Ultra 550B
-# ---------------------------------------------------------------------------
 def _env_model(var_name: str, default: str) -> str:
     val = os.getenv(var_name, "").strip()
-    if not val or any(w in val.lower() for w in ("lightning", "nano", "mini")):
+    if not val or any(w in val.lower() for w in ("lightning", "nano")):
         return default
     return val
 
